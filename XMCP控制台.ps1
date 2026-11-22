@@ -1,4 +1,4 @@
-﻿# XMCP 反代控制台 —— 单窗口，取代原来的三个 bat
+﻿﻿# XMCP 反代控制台 —— 单窗口，取代原来的三个 bat
 # 用法：双击桌面「XMCP 反代工具」快捷方式（由 XMCP.Relay.exe 启动器隐藏拉起本脚本）；命令行排障可直接跑 XMCP控制台.bat
 # 行为：读 mcp-relay.config.json -> 自动启动/检测连通性 -> 按钮随状态变化
 #       通：按钮显示 "1. 最小化（缩到右下角托盘）"，点一下立即缩托盘，零等待
@@ -366,23 +366,47 @@ function Get-StatusText {
     if ($cfg.Error) { [void]$sb.AppendLine('  !! 配置错误: ' + $cfg.Error) }
     [void]$sb.AppendLine($sep)
 
-    [void]$sb.AppendLine('[代理]')
+    # 先取一份 netstat 快照：下面的连通性诊断和 [监听] 段复用同一份，避免重复抓 netstat。
+    $nsText = ''
+    try { $nsText = (& $netstatExe -ano | Out-String) } catch { $nsText = '' }
+
+    [void]$sb.AppendLine('[代理 / 连通性]')
     $firstAddr = ''
-    # 先把每个代理的"名字 + 地址清单"收集起来，再统一按像素算列宽：
+    # 先把每个代理的"名字 + 地址清单 + 每条地址的探测结果"收集起来，再统一按像素算列宽：
     # 名字单独占一行（行尾挂 [Host改写] 这类标记），地址行从同一缩进起，
-    # 不同代理、不同地址的箭头和上游就自然落在同一列。
+    # 不同代理、不同地址的箭头和上游就自然落在同一列；每条地址行下面缩进跟一行探测结论。
     # （按字符数补空格补不齐：空格宽度和字母宽度不是一个量，中文还会回退字形）
+    $ok = 0; $bad = 0; $warn = 0; $total = 0
     $pBlocks = @()
     foreach ($p in $cfg.Proxies) {
         $listens = @()
-        for ($i = 0; $i -lt $p.ListenHost.Count; $i++) { $listens += ($p.ListenHost[$i] + ':' + $p.ListenPort[$i]) }
+        $probes  = @()
+        for ($i = 0; $i -lt $p.ListenHost.Count; $i++) {
+            $lh = $p.ListenHost[$i]; $lp = $p.ListenPort[$i]
+            $listens += ($lh + ':' + $lp)
+            $h = if ($lh -eq '0.0.0.0' -or $lh -eq '*') { '127.0.0.1' } else { $lh }
+            $url = 'http://' + $h + ':' + $lp + '/'
+            $total++
+            $code = Test-Endpoint -Url $url
+            $diag = Get-ConnDiag -Code $code -Url $url -Target $p.Target -NsText $nsText -RewriteHost $p.RewriteHost
+            switch ($diag.Verdict) {
+                '不通'     { $bad++ }
+                '上游异常' { $warn++ }
+                default    { $ok++ }
+            }
+            $probes += [pscustomobject]@{ Url = $url; Code = $code; Verdict = $diag.Verdict; Detail = $diag.Detail }
+        }
         if (-not $firstAddr -and $p.ListenHost.Count -gt 0) { $firstAddr = $p.ListenHost[0] + ':' + $p.ListenPort[0] }
-        if ($listens.Count -eq 0) { $listens = @('(没写 listen 地址)') }
+        if ($listens.Count -eq 0) {
+            $listens = @('(没写 listen 地址)')
+            $probes  += [pscustomobject]@{ Url = ''; Code = '-'; Verdict = '-'; Detail = '' }
+        }
         $pBlocks += [pscustomobject]@{
             Name    = ('  [' + $p.Name + ']')
             Listens = $listens
             Target  = $p.Target
             Tag     = if ($p.RewriteHost) { '[Host改写]' } else { '' }
+            Probes  = $probes
         }
     }
     if ($pBlocks.Count -gt 0) {
@@ -420,14 +444,31 @@ function Get-StatusText {
             $line = $b.Name
             if ($b.Tag) { $line = $line + '  ' + $b.Tag }
             [void]$sb.AppendLine($line)
-            foreach ($l in $b.Listens) {
+            for ($i = 0; $i -lt $b.Listens.Count; $i++) {
+                $l = $b.Listens[$i]
                 [void]$sb.AppendLine((& $padToCol ($indent + $l) $arrowX) + '->  ' + $b.Target)
+                $pr = $b.Probes[$i]
+                if ($pr -and $pr.Verdict -ne '-') {
+                    # 结论行：verdict 留在行尾，保留状态页按行尾词上色的逻辑；原因再缩一行。
+                    [void]$sb.AppendLine('          → ' + $pr.Code + ' ' + $pr.Verdict)
+                    if ($pr.Detail) { [void]$sb.AppendLine('            · ' + $pr.Detail) }
+                }
             }
         }
     }
-    if ($firstAddr) { $script:trayHint = 'XMCP 反代 · ' + $firstAddr }
-
     $proc = Get-RelayProcess
+    # 小结先报真正通达的条数；异常和不通各自单列，别混成一个"可达"糊过去
+    $sum = '  小结: ' + $ok + '/' + $total + '  个地址通达'
+    if ($warn -gt 0) { $sum += '，' + $warn + '  个上游异常' }
+    if ($bad -gt 0) { $sum += '，' + $bad + '  个不通' }
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine($sum)
+    [void]$sb.AppendLine('  （000=不通；5xx=反代在跑但上游没应答；401/404/200 等=已到达上游；每条原因在地址行下一行缩进）')
+    $script:lastVerdict = $ok.ToString() + '/' + $total.ToString() + ' 地址通达'
+    # 健康判定：进程在 且 所有配置地址都真正通达（5xx 不算通达，上游其实已经挂了）
+    $script:healthy = [bool]($proc -ne $null -and $total -gt 0 -and $ok -eq $total)
+
+    if ($firstAddr) { $script:trayHint = 'XMCP 反代 · ' + $firstAddr }
 
     [void]$sb.AppendLine($sep)
     if ($proc) {
@@ -438,9 +479,7 @@ function Get-StatusText {
 
     [void]$sb.AppendLine($sep)
     [void]$sb.AppendLine('[监听]')
-    # 用正则解析完整 netstat 文本（netstat | Select-String 在本机偶发只回一行，会少显示监听）
-    $nsText = ''
-    try { $nsText = (& $netstatExe -ano | Out-String) } catch { $nsText = '' }
+    # netstat 文本已在上面取过，这里复用同一份 $nsText
     foreach ($port in (Get-RelayPortList -Config $cfg)) {
         $rx = [regex]('(?m)^\s*TCP\s+([0-9\.\*\[\]:]+):' + [regex]::Escape([string]$port) + '\s+[^\s]+\s+LISTENING\s+(\d+)')
         $ms = $rx.Matches($nsText)
@@ -457,41 +496,6 @@ function Get-StatusText {
             [void]$sb.AppendLine('  端口 ' + $port + ' 没有监听')
         }
     }
-
-    [void]$sb.AppendLine($sep)
-    [void]$sb.AppendLine('[连通性] 自动检测')
-    $ok = 0
-    $bad = 0
-    $warn = 0
-    $total = 0
-    foreach ($p in $cfg.Proxies) {
-        for ($i = 0; $i -lt $p.ListenHost.Count; $i++) {
-            $h = $p.ListenHost[$i]
-            $pt = $p.ListenPort[$i]
-            if ($h -eq '0.0.0.0' -or $h -eq '*') { $h = '127.0.0.1' }
-            $url = 'http://' + $h + ':' + $pt + '/'
-            $total++
-            $code = Test-Endpoint -Url $url
-            $diag = Get-ConnDiag -Code $code -Url $url -Target $p.Target -NsText $nsText -RewriteHost $p.RewriteHost
-            switch ($diag.Verdict) {
-                '不通'     { $bad++ }
-                '上游异常' { $warn++ }
-                default    { $ok++ }
-            }
-            [void]$sb.AppendLine((('  ' + $url).PadRight(40) + ' -> ' + $code.PadRight(4) + ' ' + $diag.Verdict))
-            if ($diag.Detail) { [void]$sb.AppendLine('        · ' + $diag.Detail) }
-        }
-    }
-    # 小结先报真正通达的条数；异常和不通各自单列，别混成一个"可达"糊过去
-    $sum = '  小结: ' + $ok + '/' + $total + ' 个地址通达'
-    if ($warn -gt 0) { $sum += '，' + $warn + ' 个上游异常' }
-    if ($bad -gt 0) { $sum += '，' + $bad + ' 个不通' }
-    [void]$sb.AppendLine('')
-    [void]$sb.AppendLine($sum)
-    [void]$sb.AppendLine('  （000=不通；5xx=反代在跑但上游没应答；401/404/200 等=已到达上游；每条的原因见下面缩进行）')
-    $script:lastVerdict = $ok.ToString() + '/' + $total.ToString() + ' 地址通达'
-    # 健康判定：进程在 且 所有配置地址都真正通达（5xx 不算通达，上游其实已经挂了）
-    $script:healthy = [bool]($proc -ne $null -and $total -gt 0 -and $ok -eq $total)
 
     [void]$sb.AppendLine($sep)
     $stateFile = Join-Path $root 'firewall-state.txt'
@@ -543,7 +547,7 @@ function Set-StatusText {
     $box.Text = $Text
     Set-TextInnerPad $box
     # 结果标记上色：行尾「连通」= 深绿，「不通」= 红
-    # 只认「整行最后两个字」这个位置（用换行做右边界），[连通性] 这类标题、括号里的说明都不会被误染
+    # 只认「整行最后两个字」这个位置（用换行做右边界），段标题、括号里的说明都不会被误染
     if ($box -is [Windows.Forms.RichTextBox]) {
         try {
             $box.SelectAll()
@@ -2937,8 +2941,8 @@ XMCP 局域网反代工具 · 使用说明
 · 临时把某个本机 Web 工具暴露给同事看一眼，用完点「2. 退出关闭」即收回。
 
 五、怎么用（三步）
-1. 双击桌面「XMCP 反代工具」快捷方式（直连 powershell 隐藏启动，不弹黑窗）；命令行排障可直接跑 XMCP控制台.bat。
-   程序会自动拉起反代并自检，状态页 [连通性] 全为「连通」、healthy=True 即正常；
+1. 双击桌面「XMCP 反代工具」快捷方式（由 XMCP.Relay.exe 启动器隐藏拉起，不弹黑窗）；命令行排障可直接跑 XMCP控制台.bat。
+   程序会自动拉起反代并自检，状态页 [代理 / 连通性] 各地址全为「连通」、healthy=True 即正常；
    出现「上游异常」说明反代在跑但上游没应答，缩进行会写出具体卡在哪。
 2. 客户端（虚拟机 / 另一台电脑）里访问 http://192.168.110.1:12335/mcp（带令牌），
    或按对应软件的地址格式填 192.168.110.1:12335。
@@ -2947,7 +2951,7 @@ XMCP 局域网反代工具 · 使用说明
      "listen": ["192.168.110.1:8088"], "target": "127.0.0.1:8080",
      "rewrite_host": false, "upstream_timeout": 60
    点「重启代理」——先校验格式，通过才写盘（旧文件备份 .bak）并重启；
-   随后在状态页 [监听] 确认新端口已 LISTENING，[连通性] 显示「连通」。
+   随后在状态页 [监听] 确认新端口已 LISTENING，[代理 / 连通性] 对应地址显示「连通」。
 4. 「MCP探针」页：地址必须填「上游本体地址」（服务自己监听的那个，如 127.0.0.1:端口/mcp；
    别填反代对你的监听地址，Host 已被改写，测不出真实情况）。点「开始探测」后，
    探针按旧规范 initialize、新规范能力发现请求（server/discover）各打一发，有会话号再探通知流与会话删除，
