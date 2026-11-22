@@ -97,7 +97,7 @@ if ($cfg.Firewall.Enabled) {
                 [IO.File]::WriteAllText($pending, (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), (New-Object Text.UTF8Encoding($false)))
             } catch { }
             try {
-                Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @(
+                Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @(
                     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $syncPath + '"'), '-Apply'
                 ) | Out-Null
             } catch {

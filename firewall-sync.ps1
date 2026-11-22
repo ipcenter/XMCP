@@ -15,6 +15,17 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 . (Join-Path $root 'relay-config.ps1')
 
+# 提权 -Apply 经 Shell 拉起时宿主可能带一个控制台窗口；进程起来后先把自己藏掉（双保险）。
+try {
+    $fwSig = @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll")]  public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+'@
+    $fwUtil = Add-Type -MemberDefinition $fwSig -Name XmcpFwUtil -Namespace Win32 -PassThru
+    $fwHwnd = $fwUtil::GetConsoleWindow()
+    if ($fwHwnd -ne [IntPtr]::Zero) { [void]$fwUtil::ShowWindow($fwHwnd, 0) }
+} catch { }
+
 $GROUP = 'XMCP relay'
 $LEGACY = @(
     'XMCP block VMnet8 TCP 1-12334',
