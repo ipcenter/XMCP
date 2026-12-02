@@ -100,12 +100,27 @@ powershell -ExecutionPolicy Bypass -File ".\check-mcp-relay.ps1"     # 只做连
 | `proxies[].target` | 上游真实地址，通常 `127.0.0.1:端口`；上游只开 HTTPS 时写 `https://127.0.0.1:端口`（见下方「上游是 HTTPS」） |
 | `proxies[].rewrite_host` | 是否把 Host 头改写为 `target`。上游校验 Host → `true`；普通按域名分发的 Web 服务 → `false`。拿不准就用「MCP探针」探一次，报告的 Host 校验一节会直接给出结论 |
 | `proxies[].upstream_timeout` | 上游空闲超时（秒）。长连接类 MCP / SSE 建议调大（如 3600） |
+| `proxies[].sse_keepalive` | 是否给 SSE 长流注入心跳注释帧，默认 `true`。治客户端空闲断流 |
+| `proxies[].sse_keepalive_interval` | 静默多少秒注入一帧 `: keepalive`（默认 15 秒） |
+| `proxies[].sse_poll_interval` | 心跳检查节奏（默认 2 秒），不是心跳间隔 |
+| `proxies[].tcp_keepalive` | 是否给下游连接开 TCP keepalive，默认 `true`（Windows 30 秒起探） |
+| `proxies[].tcp_keepalive_idle` / `tcp_keepalive_interval` | TCP 探测起始时间与间隔（秒），默认 30 / 10 |
 | `log.file` / `log.max_bytes` | 反代日志文件名与单文件上限，超出自动轮转 |
 | `firewall.enabled` | 是否由启动脚本自动同步 Windows 防火墙 |
 | `firewall.local_address` | 监听所用的本机网卡地址（要和 `listen` 的 IP 一致） |
 | `firewall.remote_address` | 只对这个网段放行，默认同网段 `/24` |
 
 **加一个服务，4 步**：复制一段 `proxies` 项 → 改 `name` / `listen` / `target` → 需要就改 `rewrite_host` → 保存并重启。
+
+### 长连接保活（MCP / SSE）
+
+带 Session 的 MCP 连接器（如豆包 X-MCP）空闲时会自己掐掉 SSE 长流，重连又带旧 `Mcp-Session-Id`，上游回 404 后界面就卡在「断开」——只能手动关掉重开连接器。反代默认开了三层保护，通常不用改配置：
+
+1. **SSE 心跳**：静默 15 秒后注入 `: keepalive\n\n` 注释帧，让 TCP 上一直有字节流动，客户端空闲读超时不会触发。
+2. **TCP keepalive**：下游连接 30 秒起探（Windows 走 `SIO_KEEPALIVE_VALS`，绕过系统默认 2 小时）。
+3. **Session 自愈**：带 `Mcp-Session-Id` 的请求收到 404 或「会话失效」类 400，反代自动剥掉 Session 头重发一次，新会话号经响应头回传客户端。普通 400（参数错误）不会误重试。
+
+链路日志 `mcp-relay-trace.log` 的 END 行带 `keepalive=N` 和 `session_retry=yes/no`，可以核对心跳与自愈是否生效。
 
 ### 上游是 HTTPS
 
@@ -127,7 +142,7 @@ powershell -ExecutionPolicy Bypass -File ".\check-mcp-relay.ps1"     # 只做连
 
 ## 界面
 
-- **状态**：配置文件路径、生效的代理、进程 PID、监听端口、连通性（深绿「连通」/ 橙「上游异常」/ 红「不通」，每条下面再给一行具体原因）、防火墙规则快照。各段之间用一条横线隔开，同一段里多条代理之间也用横线分组。
+- **状态**：配置文件路径、生效的代理、进程 PID、监听端口、连通性（深绿「连通」/ 橙「上游异常」/ 红「不通」，每条下面再给一行具体原因）、防火墙规则快照。各段之间用一条横线隔开，同一段里多条代理之间也用横线分组。`->` 后的上游目标地址是可点链接：悬停变手型，左键点击用默认浏览器打开对应 URL。状态页后台每 15 秒静默探测一轮，只有连通性结论（各地址 verdict/HTTP 码、进程在否、healthy）发生变化时才刷新界面，结论不变就不动文本、不闪「检测中…」；间隔在 `$script:statusRefreshMs` 里改。
 - **配置格式**：带注释说明的样板，可直接抄。
 - **配置内容**：内置编辑器 + 校验 + 格式化（每个键一行、2 空格缩进），保存前先验证。
 - **运行日志**：二级 tab 分「控制台日志」（启停、配置读写、状态变化）、「反代日志」（每个请求的转发结果）、「链路日志」（按 `trace_id` 贯穿单次请求的接入 → 上游 → 下游交付 → 结束全过程，用于区分客户端断开、上游连不上、响应透传失败、SSE 长流静默；只记头与有无凭证，不记 Token / Session 真值 / 报文正文）与「日志详解」（字段含义、结束原因对照、SSE 读法与场景速查的静态口径说明）。
@@ -158,8 +173,8 @@ powershell -ExecutionPolicy Bypass -File ".\check-mcp-relay.ps1"     # 只做连
 启动时按 `firewall` 段自动比对并同步：
 
 - 给每个 `listen` 端口在本网卡上建**放行**规则；
-- 其余端口用 `TCP 1–(端口-1)`、`TCP (端口+1)–65535`、`UDP 全段`的**黑名单**封掉；
-- 规则组名 `XMCP relay`，配置没变化时跳过比对（想强制重来：加 `-ForceFirewall` 或删掉 `firewall-fingerprint.txt`）。
+- 其余端口用端口段 **Block** 掉（TCP；另有 `UDP 全段` 黑名单）；**Block 段会避让当前已在监听的其它服务端口**（绑在本网卡地址或 `0.0.0.0`/`::` 上的固定监听口不进黑名单，netstat 解析，毫秒级），重启 XMCP 不会把 7890 这类其它服务封掉；49152 以上的动态口区（RPC/WinNAT 等系统监听，每次开机都变）不做避让，从 VM 网段封掉它们是标准安全实践，也让防火墙指纹跨开机稳定——配置没变时不再每次弹 UAC；
+- 规则组名 `XMCP relay`，配置与在用端口名单都没变化时跳过比对（想强制重来：加 `-ForceFirewall` 或删掉 `firewall-fingerprint.txt`）。
 
 只影响「本网卡 + 本网段」，不动你其它网卡上的规则。
 

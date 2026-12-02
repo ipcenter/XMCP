@@ -1,6 +1,7 @@
 ﻿# 按 mcp-relay.config.json 同步宿主机防火墙（VMnet8 网段只放行配置里的端口）
 # 原理：Windows 防火墙 Block 规则优先于 Allow 规则。
-#       给配置里每个监听端口建 Allow，再把 1-65535 的其余部分用端口段 Block 掉。
+#       给配置里每个监听端口建 Allow，再把 1-65535 的其余部分用端口段 Block 掉；
+#       Block 段避让当前已在监听的其它服务端口（如 7890），不干涉它们。
 #
 # 用法：
 #   powershell -File firewall-sync.ps1            只比对，不修改（退出码 0=已一致，1=有差异）
@@ -50,6 +51,8 @@ function Clear-FirewallPending {
     try { Remove-Item -LiteralPath (Join-Path $root 'firewall-pending.txt') -Force -ErrorAction SilentlyContinue } catch { }
 }
 function Write-FirewallState($Rules) {
+    # 只写名称/启用/动作：端口明细已编码在规则名里（"XMCP block TCP 1-134"这种），
+    # 不再逐条调 Get-NetFirewallPortFilter——那个每条要几百毫秒，20 条规则就是好几秒。
     try {
         $lines = @()
         $lines += ('# 生成于 ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
@@ -58,8 +61,7 @@ function Write-FirewallState($Rules) {
             $lines += '（没有 XMCP relay 规则）'
         } else {
             foreach ($r in $rules) {
-                $pf = $r | Get-NetFirewallPortFilter
-                $lines += ($r.DisplayName + ' | Enabled=' + $r.Enabled + ' | ' + $r.Action + ' | ' + $pf.Protocol + ' ' + $pf.LocalPort)
+                $lines += ($r.DisplayName + ' | Enabled=' + $r.Enabled + ' | ' + $r.Action)
             }
         }
         [IO.File]::WriteAllText((Join-Path $root 'firewall-state.txt'), ($lines -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($false)))
@@ -77,7 +79,10 @@ if (-not $cfg.Firewall.Enabled) {
 $localIp  = $cfg.Firewall.LocalAddress
 $remoteIp = $cfg.Firewall.RemoteAddress
 $ports    = @(Get-RelayFirewallPorts -Config $cfg)
-$ranges   = @(Get-BlockRanges -Ports $ports)
+$usedPorts = @(Get-UsedListenPorts $localIp)
+# 反代端口 + 当前在用端口都不进 Block 段：只封"既没被反代用、也没被其它服务占"的端口
+$protected = @($ports + $usedPorts | Sort-Object -Unique)
+$ranges   = @(Get-BlockRanges -Ports $protected)
 
 # ---- 目标规则清单 ----
 $desired = @()
@@ -112,6 +117,8 @@ $extra   = @($currentNames | Where-Object { $desiredNames -notcontains $_ })
 
 Say "=== 防火墙同步（$localIp，来源 $remoteIp）==="
 Say ("  放行端口: " + $(if ($ports.Count) { ($ports -join ', ') } else { '（无）' }))
+$carved = @($usedPorts | Where-Object { $ports -notcontains $_ })
+Say ("  避让在用端口: " + $(if ($carved.Count) { ($carved -join ', ') } else { '（无）' }))
 Say ("  目标规则: " + $desired.Count + " 条（Allow " + $ports.Count + "，Block " + ($desired.Count - $ports.Count) + "）")
 
 if ($missing.Count -eq 0 -and $extra.Count -eq 0) {

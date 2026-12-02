@@ -1,5 +1,7 @@
 # 行尾约定：Windows 脚本保持 CRLF，其余按原文
 *.ps1   text eol=crlf
+firewall-sync.ps1 text eol=lf
+relay-config.ps1 text eol=lf
 *.bat   text eol=crlf
 *.py    text eol=lf
 *.json  text eol=lf

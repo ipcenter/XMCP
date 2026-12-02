@@ -19,7 +19,14 @@
       ],
       "target": "127.0.0.1:12335",
       "rewrite_host": true,
-      "upstream_timeout": 3600
+      "upstream_timeout": 3600,
+      "_长连接保活说明": "以下 6 项都可省略，默认值已开启。SSE 长流静默 15 秒注入一个注释帧心跳；TCP keepalive 30 秒起探。带 Session 的请求遇到上游 404/400 会话失效会自动剥头重试一次。",
+      "sse_keepalive": true,
+      "sse_keepalive_interval": 15,
+      "sse_poll_interval": 2,
+      "tcp_keepalive": true,
+      "tcp_keepalive_idle": 30,
+      "tcp_keepalive_interval": 10
     },
     {
       "name": "示例-第二个服务",

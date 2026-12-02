@@ -135,6 +135,12 @@ $script:taskTimer   = $null
 $script:probePs     = $null
 $script:probeHandle = $null
 $script:probeTimer  = $null
+# 状态页后台检测：15 秒一轮，只有连通性结论发生变化才刷新界面（未变化不动文本、不闪「检测中…」）
+$script:statusTimer = $null
+$script:statusChecking = $false
+$script:statusRefreshMs = 15000
+$script:statusSignature = ''      # 最近一次探测算出的连通性签名
+$script:renderedSignature = ''   # 已经渲染到界面上的签名
 $script:probeHostInfo = @{ Variant = ''; Note = ''; Skip = ''; Suggest = '' }
 $script:relayTaskMode = 'Start'
 $script:autoTrayPending = $false
@@ -278,6 +284,24 @@ function Get-HostPort {
         $r.Port = if ($Matches[2]) { $Matches[2] } else { '80' }
     }
     return $r
+}
+
+function ConvertTo-TargetUrl {
+    # 状态页上游目标串（127.0.0.1:8765 / 127.0.0.1:27123/mcp / https://...）补成可打开的 URL
+    param([string]$Target)
+    if (-not $Target) { return '' }
+    $t = $Target.Trim()
+    if ($t -match '^https?://') { return $t }
+    return 'http://' + $t
+}
+
+function Get-StatusLinkAt {
+    # 鼠标指向状态页某个字符时，返回覆盖它的那条链接（Start/Length/Url）；不在链接上返回空
+    param([int]$CharIndex)
+    foreach ($lk in $script:statusLinks) {
+        if ($CharIndex -ge $lk.Start -and $CharIndex -lt ($lk.Start + $lk.Length)) { return $lk }
+    }
+    return $null
 }
 
 function Test-PortListening {
@@ -468,6 +492,17 @@ function Get-StatusText {
     # 健康判定：进程在 且 所有配置地址都真正通达（5xx 不算通达，上游其实已经挂了）
     $script:healthy = [bool]($proc -ne $null -and $total -gt 0 -and $ok -eq $total)
 
+    # 连通性签名：后台探测据此判断要不要刷新界面（每条地址的 verdict/code、进程在否、healthy 任一变化才算变）
+    $sigParts = @()
+    foreach ($b in $pBlocks) {
+        for ($i = 0; $i -lt $b.Probes.Count; $i++) {
+            $pr = $b.Probes[$i]
+            $listen = if ($i -lt $b.Listens.Count) { $b.Listens[$i] } else { '?' }
+            $sigParts += ($listen + '=' + $pr.Verdict + '/' + $pr.Code)
+        }
+    }
+    $script:statusSignature = ($sigParts -join ';') + '|proc=' + [bool]$proc + '|healthy=' + $script:healthy
+
     if ($firstAddr) { $script:trayHint = 'XMCP 反代 · ' + $firstAddr }
 
     [void]$sb.AppendLine($sep)
@@ -544,6 +579,7 @@ function Set-TextInnerPad {
 function Set-StatusText {
     param([string]$Text)
     $box = $script:txtStatus
+    $script:statusLinks = @()
     $box.Text = $Text
     Set-TextInnerPad $box
     # 结果标记上色：行尾「连通」= 深绿，「不通」= 红
@@ -572,6 +608,22 @@ function Set-StatusText {
                 $box.SelectionFont = New-Object Drawing.Font('Consolas', 8)
                 $box.SelectionColor = [Drawing.Color]::FromArgb(30, 90, 200)
             }
+            # 上游目标地址（-> 后面那段）做成可点链接：蓝、下划线，悬停手型，点击走默认浏览器
+            $script:statusLinks = @()
+            $linkRx = [regex]'->  (\S+)'
+            $linkFont = New-Object Drawing.Font('Consolas', 9, [Drawing.FontStyle]::Underline)
+            try {
+                foreach ($m in $linkRx.Matches($box.Text)) {
+                    $tgt = $m.Groups[1].Value
+                    $url = ConvertTo-TargetUrl $tgt
+                    if (-not $url) { continue }
+                    $g = $m.Groups[1]
+                    $box.Select($g.Index, $g.Length)
+                    $box.SelectionFont = $linkFont
+                    $box.SelectionColor = [Drawing.Color]::FromArgb(30, 90, 200)
+                    $script:statusLinks += [pscustomobject]@{ Start = $g.Index; Length = $g.Length; Url = $url }
+                }
+            } finally { $linkFont.Dispose() }
             $box.Select(0, 0)
         } catch { }
     }
@@ -614,8 +666,12 @@ function Apply-ButtonState {    if (-not $script:btnRun) { return }
 }
 
 function Update-Status {
+    # 强制渲染：启动、重启完成、手动刷新走这条，界面先占位再检测
+    if ($script:statusChecking) { return }    # 上一轮检测还没跑完，定时器别叠上来
+    $script:statusChecking = $true
     $swStatus = [Diagnostics.Stopwatch]::StartNew()
     $script:txtStatus.Cursor = [Windows.Forms.Cursors]::WaitCursor
+    $script:statusLinks = @()
     $script:txtStatus.Text = '检测中…'
     $script:txtStatus.Refresh()
     $text = ''
@@ -624,13 +680,45 @@ function Update-Status {
     } catch {
         $text = '检测出错: ' + $_.Exception.Message
         $script:healthy = $false
+        $script:statusSignature = ''
         Write-UiLog ('status error: ' + $_.Exception.Message)
     } finally {
         $script:txtStatus.Cursor = [Windows.Forms.Cursors]::Default
+        $script:statusChecking = $false
     }
     Set-StatusText $text
     Apply-ButtonState
+    $script:renderedSignature = $script:statusSignature
     Write-UiLog ('status updated: ' + $script:lastVerdict + '  healthy=' + $script:healthy + '  took=' + [Math]::Round($swStatus.Elapsed.TotalSeconds, 1) + 's')
+}
+
+function Background-StatusCheck {
+    # 后台静默探测：连通性签名没变就不碰界面；变了才渲染一次，避免每 15 秒闪一次「检测中…」
+    if ($script:statusChecking) { return }
+    $script:statusChecking = $true
+    $text = ''
+    $err = $null
+    try {
+        $text = Get-StatusText
+    } catch {
+        $err = $_.Exception.Message
+        $script:healthy = $false
+        $script:statusSignature = ''
+        Write-UiLog ('background status error: ' + $err)
+    } finally {
+        $script:statusChecking = $false
+    }
+    if ($err) {
+        Set-StatusText ('检测出错: ' + $err)
+        Apply-ButtonState
+        $script:renderedSignature = $script:statusSignature
+        return
+    }
+    if ($script:statusSignature -eq $script:renderedSignature) { return }
+    Set-StatusText $text
+    Apply-ButtonState
+    $script:renderedSignature = $script:statusSignature
+    Write-UiLog ('status changed: ' + $script:lastVerdict + '  healthy=' + $script:healthy)
 }
 
 # ---- 代理启停放到后台 runspace，UI 线程不被占用（窗口可拖动 / 可最小化 / 不"未响应"）----
@@ -2095,6 +2183,25 @@ $txt.Size = New-Object Drawing.Size(626, 358)
 $txt.Anchor = [Windows.Forms.AnchorStyles]::Top -bor [Windows.Forms.AnchorStyles]::Left
 $tabStatus.Controls.Add($txt)
 $script:txtStatus = $txt
+$script:statusLinks = @()
+# 状态页上游目标地址：悬停变手型，左键点击用默认浏览器打开对应 URL
+$txt.Add_MouseMove({
+    param($sender, $e)
+    try {
+        $idx = $sender.GetCharIndexFromPosition($e.Location)
+        $lk = Get-StatusLinkAt $idx
+        $sender.Cursor = if ($lk) { [Windows.Forms.Cursors]::Hand } else { [Windows.Forms.Cursors]::Default }
+    } catch { }
+})
+$txt.Add_MouseClick({
+    param($sender, $e)
+    try {
+        if ($e.Button -ne [Windows.Forms.MouseButtons]::Left) { return }
+        $idx = $sender.GetCharIndexFromPosition($e.Location)
+        $lk = Get-StatusLinkAt $idx
+        if ($lk) { Start-Process -FilePath $lk.Url | Out-Null }
+    } catch { }
+})
 if (-not ('XMcp.RichPad' -as [type])) {
     Add-Type -Namespace XMcp -Name RichPad -MemberDefinition @'
 [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
@@ -3302,6 +3409,18 @@ $script:probeTimer.add_Tick({
     $script:btnProbe.Enabled = $true
 })
 
+# 状态页后台检测：15 秒一轮；有后台启停/探针任务在跑或上一轮没检完时跳过；结论变了才刷新界面
+$script:statusTimer = New-Object Windows.Forms.Timer
+$script:statusTimer.Interval = $script:statusRefreshMs
+$script:statusTimer.add_Tick({
+    try {
+        if ($script:bgHandle -or $script:probeHandle) { return }
+        if ($script:statusChecking) { return }
+        Background-StatusCheck
+    } catch { }
+})
+$script:statusTimer.Start()
+
 # 窗体可拉伸：所有控件按当前客户区重新排布（不依赖 Anchor，本机 Anchor 会算错尺寸）
 function Update-Layout {
     try {
@@ -3436,6 +3555,7 @@ try {
     try { $script:taskTimer.Stop(); $script:taskTimer.Dispose() } catch { }
     try { $script:probeTimer.Stop(); $script:probeTimer.Dispose() } catch { }
     try { $script:cfgUiTimer.Stop(); $script:cfgUiTimer.Dispose() } catch { }
+    try { $script:statusTimer.Stop(); $script:statusTimer.Dispose() } catch { }
     try { if ($script:bgPs) { $script:bgPs.Dispose() } } catch { }
     try { if ($script:probePs) { $script:probePs.Dispose() } } catch { }
     try { if ($script:singleton) { $script:singleton.ReleaseMutex(); $script:singleton.Dispose() } } catch { }

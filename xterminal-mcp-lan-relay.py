@@ -164,6 +164,49 @@ DEFAULT_CONFIG = {
     ]
 }
 
+# ---- 长连接保活参数（可在每个 proxy 里覆盖）----
+# 背景：MCP Streamable HTTP 的 GET /mcp 是一条 SSE 长流，上游可能几十秒不发事件。
+# 客户端（例如豆包的 X-MCP 连接器）有自己的空闲读超时，静默期会把连接 RST 掉；
+# 反代下一次想往下游写时才收到 WinError 10053，于是日志里全是 DOWNSTREAM_WRITE_ERROR。
+# 对策：静默期由反代按 SSE 规范注入注释帧 ": keepalive\n\n"。注释行要求客户端忽略，
+# 但 TCP 上一直有字节流动，空闲超时和 NAT 会话回收都不会触发。
+DEFAULT_SSE_KEEPALIVE = True
+DEFAULT_SSE_KEEPALIVE_INTERVAL = 15.0   # 静默多少秒注入一帧
+DEFAULT_SSE_POLL_INTERVAL = 2.0         # 轮询上游 socket 的间隔（秒）
+
+# Windows 默认 2 小时才开始 TCP keepalive 探测，等于没开；这里改成 30 秒起探。
+DEFAULT_TCP_KEEPALIVE = True
+DEFAULT_TCP_KEEPALIVE_IDLE = 30.0
+DEFAULT_TCP_KEEPALIVE_INTERVAL = 10.0
+
+# 上游回 400/404 时，用这些关键词判断是不是"会话已失效"（而不是普通业务错误）。
+# 只在请求带 Mcp-Session-Id 时才做剥离重试，避免误伤无状态请求。
+SESSION_ERROR_MARKS = (
+    b"session not found", b"session expired", b"invalid session",
+    b"unknown session", b"session terminated", b"session does not exist",
+    b"session id", b"session not exists", b"session has been closed",
+)
+
+
+def _conf_number(item, key, default, minimum):
+    """配置项取浮点值；缺失/非法/小于下限都用默认值，不让配置把反代搞崩。"""
+    try:
+        value = float(item.get(key, default))
+    except (TypeError, ValueError):
+        return default
+    return value if value >= minimum else default
+
+
+def _looks_like_session_error(status, body_peek):
+    """带 session 的请求收到 400/404 时，判断是否值得剥掉 Session 头重试一次。"""
+    if status == 404:
+        # 带 Mcp-Session-Id 的 404 在 MCP 里基本就是会话已被上游回收；
+        # 万一只是路径本身不存在，剥掉头重试也还是 404，代价只有一次请求。
+        return True
+    lowered = (body_peek or b"").lower()
+    return any(mark in lowered for mark in SESSION_ERROR_MARKS)
+
+
 _LOG_PATH = os.path.join(SCRIPT_DIR, "mcp-relay.log")
 _LOG_MAX_BYTES = 5 * 1024 * 1024
 
@@ -254,6 +297,9 @@ class Trace:
         self.has_session = "yes" if hd.get("mcp-session-id") else "no"
         self.auth = "present" if hd.get("authorization") else "missing"
         self._sse_tail = ""
+        # 保活与会话自愈计数，只进链路日志，不改变业务数据
+        self.keepalive_frames = 0
+        self.session_retry = False
 
     def _stamp(self):
         return time.strftime("%Y-%m-%d %H:%M:%S") + ".%03d" % int((time.time() % 1) * 1000)
@@ -304,7 +350,9 @@ class Trace:
                   first_down_ms=_ms(self.first_downstream_write, self.t0),
                   first_event_ms=_ms(self.first_sse_event, self.t0),
                   last_active_ms=_ms(self.last_activity, self.t0),
-                  backpressure="n/a", idle=idle)
+                  backpressure="n/a", idle=idle,
+                  keepalive=self.keepalive_frames,
+                  session_retry="yes" if self.session_retry else "no")
 
 
 def parse_addr(text, field):
@@ -406,6 +454,17 @@ def load_config():
                 "rewrite_host": rewrite,
                 "host_header": host_header,
                 "timeout": timeout,
+                # 长连接保活：默认开启，proxy 里可单独关掉或调间隔
+                "sse_keepalive": bool(item.get("sse_keepalive", DEFAULT_SSE_KEEPALIVE)),
+                "sse_keepalive_interval": _conf_number(
+                    item, "sse_keepalive_interval", DEFAULT_SSE_KEEPALIVE_INTERVAL, 1.0),
+                "sse_poll_interval": _conf_number(
+                    item, "sse_poll_interval", DEFAULT_SSE_POLL_INTERVAL, 0.1),
+                "tcp_keepalive": bool(item.get("tcp_keepalive", DEFAULT_TCP_KEEPALIVE)),
+                "tcp_keepalive_idle": _conf_number(
+                    item, "tcp_keepalive_idle", DEFAULT_TCP_KEEPALIVE_IDLE, 1.0),
+                "tcp_keepalive_interval": _conf_number(
+                    item, "tcp_keepalive_interval", DEFAULT_TCP_KEEPALIVE_INTERVAL, 1.0),
             }
         )
 
@@ -424,6 +483,109 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
     # BaseHTTPRequestHandler 默认按 HTTP/1.0 关连接语义写日志，这里统一简化
     def log_message(self, fmt, *args):
         log("[%s:%s] %s" % (self.PROXY["name"], self.address_string(), fmt % args))
+
+    def setup(self):
+        """在基类建好连接后立刻打开 TCP keepalive，不等业务请求。"""
+        super().setup()
+        if not self.PROXY.get("tcp_keepalive", True):
+            return
+        sock = self.connection
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            idle_ms = int(self.PROXY.get("tcp_keepalive_idle", 30) * 1000)
+            intvl_ms = int(self.PROXY.get("tcp_keepalive_interval", 10) * 1000)
+            if sys.platform == "win32" and hasattr(socket, "SIO_KEEPALIVE_VALS"):
+                # Windows 的 SIO_KEEPALIVE_VALS 单位是毫秒，能绕过默认 2 小时的探测间隔
+                sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, idle_ms, intvl_ms))
+            elif hasattr(socket, "TCP_KEEPIDLE"):
+                # Linux/macOS 用 setsockopt，单位是秒
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, max(1, idle_ms // 1000))
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, max(1, intvl_ms // 1000))
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+        except OSError as exc:
+            # keepalive 只是加固手段，设不上就继续正常服务，不能因此拒绝连接
+            log("TCP KEEPALIVE SET FAIL [%s] -> %s" % (self.PROXY["name"], exc))
+
+    def _upstream_request(self, headers, body, method, path):
+        """新建一次上游连接并发出请求，返回 (conn, response)。session 重试会调两次。"""
+        cfg = self.PROXY
+        target_host, target_port = cfg["target"]
+        if cfg.get("target_scheme") == "https":
+            conn = http.client.HTTPSConnection(target_host, target_port,
+                                               timeout=cfg["timeout"], context=SSL_CONTEXT)
+        else:
+            conn = http.client.HTTPConnection(target_host, target_port, timeout=cfg["timeout"])
+        conn.request(method, path, body=body, headers=headers)
+        return conn, conn.getresponse()
+
+    def _pump_chunked(self, response, conn, tr, prefix=b"", keepalive=False):
+        """chunked 透传；keepalive=True 时按 SSE 规范注入注释帧，防止空闲期被客户端掐断。
+
+        实现要点：response.read1() 在 SSE 静默期会一直阻塞，主循环没机会写心跳，
+        所以心跳交给独立线程定时检查 tr.last_activity；下游写操作统一用一把锁保护，
+        避免真实事件帧和心跳帧在 chunked 边界上交错。注释行以 ':' 开头，SSE 客户端
+        按规范忽略，但 TCP 上持续有字节流动，空闲读超时/NAT 回收都不会触发。
+        """
+        cfg = self.PROXY
+        poll = cfg.get("sse_poll_interval", DEFAULT_SSE_POLL_INTERVAL)
+        hb_interval = cfg.get("sse_keepalive_interval", DEFAULT_SSE_KEEPALIVE_INTERVAL)
+        hb_payload = b": keepalive\n\n"
+        write_lock = threading.Lock()
+        stop = threading.Event()
+
+        def write_chunk(payload):
+            # size 行 + 数据 + CRLF 必须作为一个整体写出，不能让心跳插在中间
+            with write_lock:
+                self.wfile.write(b"%x\r\n" % len(payload))
+                self.wfile.write(payload)
+                self.wfile.write(b"\r\n")
+                self.wfile.flush()
+
+        def heartbeat_loop():
+            last_hb = time.time()
+            while not stop.wait(poll):
+                now = time.time()
+                # 只在真正静默时发，而且按 hb_interval 节流：
+                # 否则 poll=0.5/hb=15 时会变成每 0.5 秒一帧，白白浪费流量
+                if now - tr.last_activity < hb_interval or now - last_hb < hb_interval:
+                    continue
+                try:
+                    write_chunk(hb_payload)
+                    tr.mark_downstream_bytes(len(hb_payload))
+                    tr.keepalive_frames += 1
+                    last_hb = now
+                except Exception:
+                    # 下游已经走了，让它随主循环一起收尾
+                    break
+
+        hb_thread = None
+        if keepalive:
+            hb_thread = threading.Thread(target=heartbeat_loop, daemon=True,
+                                         name="sse-keepalive-%s" % tr.trace_id)
+            hb_thread.start()
+
+        pending = prefix
+        try:
+            while True:
+                if pending:
+                    data, pending = pending, b""
+                else:
+                    data = response.read1(4096)
+                if not data:
+                    break
+                tr.mark_upstream_bytes(len(data))
+                tr.detect_sse_event(data)
+                tr.touch()
+                write_chunk(data)
+                tr.mark_downstream_bytes(len(data))
+
+            with write_lock:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+        finally:
+            stop.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=0.5)
 
     def _read_chunked_body(self):
         """读取客户端发来的 chunked 请求体并还原为完整 bytes（MCP 请求体很小）。"""
@@ -480,17 +642,13 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
         if body is not None:
             headers["Content-Length"] = str(len(body))
 
-        # ---- 3. 请求上游 ----
+        # ---- 3. 请求上游（带 Session 失效自动剥离重试）----
         target_host, target_port = cfg["target"]
-        if cfg.get("target_scheme") == "https":
-            conn = http.client.HTTPSConnection(target_host, target_port, timeout=cfg["timeout"],
-                                               context=SSL_CONTEXT)
-        else:
-            conn = http.client.HTTPConnection(target_host, target_port, timeout=cfg["timeout"])
         connect_t0 = time.time()
+        conn = None
+        prefix = b""          # 探测 session 错误时预读的响应体，不重试就要原样补回去
         try:
-            conn.request(method, path, body=body, headers=headers)
-            response = conn.getresponse()
+            conn, response = self._upstream_request(headers, body, method, path)
         except socket.timeout as exc:
             log("UPSTREAM TIMEOUT [%s] %s %s -> %s" % (cfg["name"], method, path, exc))
             tr.finish(REASON_RESPONSE_TIMEOUT)
@@ -506,7 +664,11 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
             except Exception:
                 pass
-            conn.close()
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             self.close_connection = True
             return
         except Exception as exc:  # noqa: BLE001
@@ -524,9 +686,65 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
             except Exception:
                 pass
-            conn.close()
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             self.close_connection = True
             return
+
+        # 预读可能扣减 response.length，先记下原始长度用于回写 Content-Length
+        original_length = response.length
+
+        # ---- 3b. Session 失效自动剥离重试 ----
+        # 带 Session 的连接器在空闲断流后会自动重连，但带上的是旧 Mcp-Session-Id；
+        # 上游一旦回收了会话就回 404/400，客户端界面卡在"断开"，只能手动关掉重开。
+        # 这里在回写响应头之前自愈一次：剥掉 Session 头重发，让上游发新会话号回来。
+        session_keys = [k for k in headers if k.lower() == "mcp-session-id"]
+        if session_keys and response.status in (400, 404):
+            peek = b""
+            try:
+                peek = response.read1(2048)
+            except Exception:
+                pass
+            if _looks_like_session_error(response.status, peek):
+                tr.session_retry = True
+                tr.event("SESSION_RETRY", status=response.status, method=method,
+                         path=path, reason="session_invalid")
+                log("SESSION RETRY [%s] %s %s -> upstream %s, drop Mcp-Session-Id" %
+                    (cfg["name"], method, path, response.status))
+                try:
+                    response.close()
+                    conn.close()
+                except Exception:
+                    pass
+                retry_headers = {k: v for k, v in headers.items()
+                                 if k.lower() != "mcp-session-id"}
+                try:
+                    conn, response = self._upstream_request(retry_headers, body, method, path)
+                    # 重试成功时上游响应头里会带回新的 Mcp-Session-Id，
+                    # 下面原样透传响应头，客户端无感换会话。
+                except Exception as exc:  # noqa: BLE001
+                    log("SESSION RETRY FAIL [%s] %s %s -> %s" % (cfg["name"], method, path, exc))
+                    tr.finish(REASON_UPSTREAM_DISCONNECTED)
+                    payload = ('{"jsonrpc":"2.0","error":{"code":-32099,'
+                               '"message":"relay session retry failed: %s"},"id":null}' % exc).encode("utf-8")
+                    self.send_response_only(502, "Bad Gateway")
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(payload)
+                        self.wfile.flush()
+                    except Exception:
+                        pass
+                    self.close_connection = True
+                    return
+            else:
+                # 400 但不是会话错误（比如参数不合法）：预读的字节要补回正文
+                prefix = peek
 
         # 上游响应日志：识别 SSE 流（200 + text/event-stream 只代表流已建立，不等于收到首帧）
         resp_ctype = response.getheader("Content-Type", "")
@@ -541,7 +759,9 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
 
         # ---- 4. 回写状态行与响应头 ----
         self.send_response_only(response.status, response.reason)
-        upstream_length = response.length  # chunked 或 close-delimited 时为 None
+        # 用预读前的长度：read1() 探测 session 错误会扣减 response.length，
+        # 直接拿扣减后的值会把 Content-Length 写成 0，客户端读不到响应体。
+        upstream_length = original_length  # chunked 或 close-delimited 时为 None
         for key, value in response.getheaders():
             if key.lower() in HOP_BY_HOP or key.lower() == "content-length":
                 continue
@@ -561,26 +781,17 @@ class RelayHandler(http.server.BaseHTTPRequestHandler):
             if method == "HEAD" or response.status in (204, 304):
                 pass
             elif chunked_to_client:
-                while True:
-                    # 必须用 read1：read(4096) 对 chunked 流会一直凑满 4096 字节才返回，
-                    # 像 subscriptions/listen 这种先回一个小 ack 帧、再挂起等事件的 SSE 长流，
-                    # 首帧会卡在内部缓冲区发不出去，客户端收不到任何字节而超时。
-                    # read1 只取当前可读的一块就返回，读到多少转多少。
-                    data = response.read1(4096)
-                    if not data:
-                        break
-                    tr.mark_upstream_bytes(len(data))
-                    tr.detect_sse_event(data)
-                    tr.touch()
-                    self.wfile.write(b"%x\r\n" % len(data))
-                    self.wfile.write(data)
-                    self.wfile.write(b"\r\n")
-                    self.wfile.flush()
-                    tr.mark_downstream_bytes(len(data))
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
+                # 只有 SSE 长流才注入心跳；普通 chunked 响应保持纯透传，
+                # 免得往 JSON 正文里掺注释帧。
+                self._pump_chunked(
+                    response, conn, tr, prefix,
+                    keepalive=tr.sse and cfg.get("sse_keepalive", True))
             else:
                 remaining = upstream_length
+                if prefix:
+                    self.wfile.write(prefix)
+                    tr.mark_downstream_bytes(len(prefix))
+                    remaining -= len(prefix)
                 while remaining > 0:
                     data = response.read(min(65536, remaining))
                     if not data:

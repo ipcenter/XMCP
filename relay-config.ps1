@@ -198,13 +198,44 @@ function Get-BlockRanges {
     return $ranges
 }
 
+# Windows 动态（临时）端口区下限：49152-65535 是系统保留给临时端口的区段，
+# RPC / WinNAT 等系统监听口每次开机都会在这里变，不进避让名单——
+# 否则在用端口名单每次开机都不同，指纹永远对不上，每次重启都要全量重比 + 弹一次 UAC。
+# 这些系统口被封从 VM 网段进不来是标准安全实践；真实服务（7890 等固定端口）都在 49152 以下，照样避让。
+$script:XMCP_EPHEMERAL_PORT_FLOOR = 49152
+
+# 取当前已在监听、且绑在本机 VMnet8 地址或通配地址上的 TCP 端口（只取 49152 以下的固定监听口）：
+# 这些是其它服务在用的端口，Block 段要避让，避免重启 XMCP 把它们封掉。
+# 用 netstat 文本解析而不是 Get-NetTCPConnection：后者在本机单次要约 20 秒，netstat 不到 1 秒。
+function Get-UsedListenPorts {
+    param([string]$LocalAddress)
+    $used = @{}
+    try {
+        $netstatExe = Join-Path (Join-Path $env:SystemRoot 'System32') 'netstat.exe'
+        if (-not (Test-Path -LiteralPath $netstatExe)) { $netstatExe = 'netstat.exe' }
+        $nsText = & $netstatExe -ano | Out-String
+        $rx = [regex]'(?m)^\s*TCP\s+([^\s]+):(\d+)\s+[^\s]+\s+LISTENING\s+\d+'
+        foreach ($m in $rx.Matches($nsText)) {
+            $port = [int]$m.Groups[2].Value
+            if ($port -ge $script:XMCP_EPHEMERAL_PORT_FLOOR) { continue }
+            $addr = $m.Groups[1].Value
+            if ($addr -eq '0.0.0.0' -or $addr -eq '[::]' -or $addr -eq $LocalAddress -or $addr -eq ('[' + $LocalAddress + ']')) {
+                $used[$port] = $true
+            }
+        }
+    } catch { }
+    return @($used.Keys | Sort-Object)
+}
+
 # 防火墙规则的"配置指纹"：配置没变且上次比对一致时，启动脚本可以跳过重复比对（省 20–40 秒）
+# 在用端口也进指纹：有新服务起停时重新比对一次，避让名单才会更新
 function Get-RelayFirewallFingerprint {
     param($Config)
     if (-not $Config -or $Config.Error) { return '' }
     if (-not $Config.Firewall.Enabled) { return 'disabled' }
     $ports = @(Get-RelayFirewallPorts -Config $Config)
+    $used  = @(Get-UsedListenPorts $Config.Firewall.LocalAddress | Where-Object { $ports -notcontains $_ })
     $udp = 'udp=0'
     if ($Config.Firewall.BlockUdp -ne $false) { $udp = 'udp=1' }
-    return ($Config.Firewall.LocalAddress + '|' + $Config.Firewall.RemoteAddress + '|' + ($ports -join ',') + '|' + $udp)
+    return ($Config.Firewall.LocalAddress + '|' + $Config.Firewall.RemoteAddress + '|' + ($ports -join ',') + '|' + $udp + '|used=' + ($used -join ','))
 }

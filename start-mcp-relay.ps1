@@ -116,6 +116,8 @@ if ($cfg.Firewall.Enabled) {
 }
 
 # ---- 启动：用 Win32_Process.Create，完全分离，关窗口不影响 ----
+# 记下启动时间戳：日志 FATAL 只认这条之后写入的，不把历史旧 FATAL 当成本次失败
+$startStamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
 $cmdLine = '"{0}" "{1}"' -f $exe, $pyScript
 $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
     CommandLine      = $cmdLine
@@ -128,8 +130,13 @@ if ($created.ReturnValue -ne 0 -or -not $created.ProcessId) {
 $relayPid = $created.ProcessId
 $relayPid | Set-Content -LiteralPath $pidFile -Encoding ascii
 
-Start-Sleep -Seconds 2
-if (-not (Get-Process -Id $relayPid -ErrorAction SilentlyContinue)) {
+# 等进程起来：200ms 轮询，一起来就继续（原来固定 Start-Sleep 2 死等 2 秒）
+$alive = $false
+for ($i = 0; $i -lt 10; $i++) {
+    Start-Sleep -Milliseconds 200
+    if (Get-Process -Id $relayPid -ErrorAction SilentlyContinue) { $alive = $true; break }
+}
+if (-not $alive) {
     Write-Host "启动失败，进程已退出。日志: $(Join-Path $root $cfg.LogFile)"
     $logPath = Join-Path $root $cfg.LogFile
     if (Test-Path -LiteralPath $logPath) { Get-Content -LiteralPath $logPath -Tail 20 -Encoding utf8 | ForEach-Object { Write-Host "  $_" } }
@@ -140,12 +147,30 @@ Write-Host ""
 Write-Host "反代已启动 (PID $relayPid)，解释器 $exe"
 Write-Host "  运行日志: $(Join-Path $root $cfg.LogFile)"
 Write-Host "--- 当前监听 ---"
+# 一次 netstat 全量拿回来按端口过滤；python 冷启动绑端口要约 1 秒，
+# 先轮询（最多 3 秒）等本进程在非回环地址上完成绑定，再打印快照
+$nsText = ''
+$rxBound = $null
+$listenDeadline = (Get-Date).AddSeconds(3)
+while ((Get-Date) -lt $listenDeadline) {
+    Start-Sleep -Milliseconds 300
+    try { $nsText = (& $netstatExe -ano | Out-String) } catch { $nsText = '' }
+    foreach ($port in (Get-RelayPortList -Config $cfg)) {
+        $rxBound = [regex]('(?m)^\s*TCP\s+(?!127\.0\.0\.1|::1)[^\s]+:' + [regex]::Escape([string]$port) + '\s+[^\s]+\s+LISTENING\s+' + $relayPid)
+        if ($rxBound.IsMatch($nsText)) { break }
+    }
+    if ($rxBound -and $rxBound.IsMatch($nsText)) { break }
+}
 foreach ($port in (Get-RelayPortList -Config $cfg)) {
-    & $netstatExe -ano | Select-String "LISTENING" | Select-String ":$port" |
-        ForEach-Object { Write-Host "  $($_.Line.Trim())" }
+    $rx = [regex]('(?m)^\s*TCP\s+[^\s]+:' + [regex]::Escape([string]$port) + '\s+[^\s]+\s+LISTENING\s+\d+')
+    foreach ($m in $rx.Matches($nsText)) {
+        Write-Host ("  " + $m.Value.Trim())
+    }
 }
 $logPath = Join-Path $root $cfg.LogFile
 if (Test-Path -LiteralPath $logPath) {
-    $bad = Select-String -LiteralPath $logPath -Pattern 'FATAL' -Encoding utf8 | Select-Object -Last 1
+    $bad = Select-String -LiteralPath $logPath -Pattern 'FATAL' -Encoding utf8 |
+        Where-Object { $_.Line -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})' -and $Matches[1] -ge $startStamp } |
+        Select-Object -Last 1
     if ($bad) { Write-Host "  注意: 日志里有 FATAL -> $($bad.Line)"; exit 1 }
 }
