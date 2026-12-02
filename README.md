@@ -99,6 +99,7 @@ powershell -ExecutionPolicy Bypass -File ".\check-mcp-relay.ps1"     # 只做连
 | `proxies[].listen` | 对外监听地址，`"IP:端口"`，可写多个（IPv6 用 `[::1]:端口`） |
 | `proxies[].target` | 上游真实地址，通常 `127.0.0.1:端口`；上游只开 HTTPS 时写 `https://127.0.0.1:端口`（见下方「上游是 HTTPS」） |
 | `proxies[].rewrite_host` | 是否把 Host 头改写为 `target`。上游校验 Host → `true`；普通按域名分发的 Web 服务 → `false`。拿不准就用「MCP探针」探一次，报告的 Host 校验一节会直接给出结论 |
+| `proxies[].host_header` | 可选。`rewrite_host: true` 时把改写后的 Host 固定为这个地址（如 `"192.168.1.20:4321"`），不写就用 `target` 的 host:port。对外访问地址会自动变化、而上游按 Host 校验导致异常时，用它钉死 |
 | `proxies[].upstream_timeout` | 上游空闲超时（秒）。长连接类 MCP / SSE 建议调大（如 3600） |
 | `proxies[].sse_keepalive` | 是否给 SSE 长流注入心跳注释帧，默认 `true`。治客户端空闲断流 |
 | `proxies[].sse_keepalive_interval` | 静默多少秒注入一帧 `: keepalive`（默认 15 秒） |

@@ -2284,6 +2284,9 @@ $txtSample.Text = @'
       ],
       "target": "127.0.0.1:12335", # 上游：XTerminal 本机监听
       "rewrite_host": true,        # XTerminal 必须 true，否则 403
+      "host_header": "192.168.1.20:4321",  # 可选：Host 改写固定用这个对外地址（新增参数）。
+                                   # 上游按 Host 校验、而你的对外访问地址会自动变化导致异常时，
+                                   # 用它把 Host 钉死；不写就用 target 的 host:port
       "upstream_timeout": 3600
     },
     {
