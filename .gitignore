@@ -36,5 +36,8 @@ __pycache__/
 Thumbs.db
 desktop.ini
 
+# ===== 发布打包产物（绿色版 zip，Release 附件单独上传，不入库）=====
+XMCP-release/
+
 # ===== 本地备忘录（内部开发过程，不对外）=====
 开发记录-本地备忘.md
