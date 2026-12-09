@@ -90,10 +90,11 @@ function Get-RelayConfig {
         LogFile  = 'mcp-relay.log'
         Firewall = [pscustomobject]@{
             Enabled       = $true
-            LocalAddress  = '192.168.110.1'
-            RemoteAddress = '192.168.110.0/24'
-            BlockUdp      = $true
+            # 只留「启动时是否跑防火墙同步」这一个总闸。
+            # 本机地址 / 来源网段 / block_udp / block_unused_ports 全部只在 firewall-manual.json 里保存一份，
+            # 主配置不再重复保存（写了也不生效，会记进 FirewallLegacy 并在控制台提示删掉）。
         }
+        FirewallLegacy = @()
         Error    = $null
     }
 
@@ -124,10 +125,11 @@ function Get-RelayConfig {
 
     if ($raw.firewall) {
         $fw = $raw.firewall
-        if ($fw.enabled -ne $null)        { $cfg.Firewall.Enabled = [bool]$fw.enabled }
-        if ($fw.local_address)            { $cfg.Firewall.LocalAddress = [string]$fw.local_address }
-        if ($fw.remote_address)           { $cfg.Firewall.RemoteAddress = [string]$fw.remote_address }
-        if ($fw.block_udp -ne $null)      { $cfg.Firewall.BlockUdp = [bool]$fw.block_udp }
+        if ($fw.enabled -ne $null) { $cfg.Firewall.Enabled = [bool]$fw.enabled }
+        # 这些字段已经搬到 firewall-manual.json（防火墙页），主配置里残留时记下来提示，不采信
+        foreach ($k in @('local_address', 'remote_address', 'block_udp', 'block_unused_ports')) {
+            if ($fw.PSObject.Properties[$k] -and $null -ne $fw.$k) { $cfg.FirewallLegacy += $k }
+        }
     }
 
     $proxies = @()
@@ -171,15 +173,20 @@ function Get-RelayPortList {
     return ($ports | Sort-Object -Unique)
 }
 
-# 需要防火墙放行的端口：凡监听在 firewall.local_address（或 0.0.0.0）上的端口
+# 需要防火墙放行的端口：凡监听在 firewall-manual.json 里 local_address（或 0.0.0.0）上的端口
+# 本机地址只住 firewall-manual.json 一处，主配置不再保存；-LocalAddress 只是给已经读到值的调用方省一次文件读
 function Get-RelayFirewallPorts {
-    param($Config)
+    param($Config, [string]$LocalAddress)
+    if (-not $LocalAddress) {
+        $m = Get-RelayFirewallManual -Root $PSScriptRoot
+        $LocalAddress = $m.LocalAddress
+    }
     $ports = @()
     foreach ($p in $Config.Proxies) {
         for ($i = 0; $i -lt $p.ListenHost.Count; $i++) {
             $h  = $p.ListenHost[$i]
             $pt = $p.ListenPort[$i]
-            if ($h -eq $Config.Firewall.LocalAddress -or $h -eq '0.0.0.0' -or $h -eq '*') { $ports += $pt }
+            if ($LocalAddress -and ($h -eq $LocalAddress -or $h -eq '0.0.0.0' -or $h -eq '*')) { $ports += $pt }
         }
     }
     return ($ports | Sort-Object -Unique)
@@ -227,15 +234,63 @@ function Get-UsedListenPorts {
     return @($used.Keys | Sort-Object)
 }
 
+# 防火墙页签的"手动设置"文件（控制台防火墙 tab 写，firewall-sync 读；不存在=全部走配置默认）：
+#   enabled            总开关：true=黑白名单生效；false=名单全部不生效，只保留反代端口放行
+#   block_unused_ports 端口段白名单机制（仅总开关开时参与）
+#   allow / block      手动白名单/黑名单，端口或端口段字符串，如 "8000"、"8000-8010"
+function Get-RelayFirewallManual {
+    param([string]$Root = $PSScriptRoot)
+    # 本机地址/来源网段/UDP/端口段全部只在这份文件里，主配置不再保存同一份（避免两处各写一份）
+    $o = [pscustomobject]@{ Enabled = $null; BlockUnused = $null; LocalAddress = $null; RemoteAddress = $null; BlockUdp = $null; Allow = @(); Block = @() }
+    $p = Join-Path $Root 'firewall-manual.json'
+    if (-not (Test-Path -LiteralPath $p)) { return $o }
+    try {
+        $raw = Get-Content -LiteralPath $p -Raw -Encoding utf8 | ConvertFrom-Json
+        if ($raw.PSObject.Properties['enabled'] -and $null -ne $raw.enabled) { $o.Enabled = [bool]$raw.enabled }
+        if ($raw.PSObject.Properties['block_unused_ports'] -and $null -ne $raw.block_unused_ports) { $o.BlockUnused = [bool]$raw.block_unused_ports }
+        if ($raw.PSObject.Properties['local_address'] -and $raw.local_address) { $o.LocalAddress = [string]$raw.local_address }
+        if ($raw.PSObject.Properties['remote_address'] -and $raw.remote_address) { $o.RemoteAddress = [string]$raw.remote_address }
+        if ($raw.PSObject.Properties['block_udp'] -and $null -ne $raw.block_udp) { $o.BlockUdp = [bool]$raw.block_udp }
+        foreach ($k in @('allow', 'block')) {
+            $v = $raw.PSObject.Properties[$k]
+            if ($v -and $v.Value) {
+                $list = @()
+                foreach ($item in @($v.Value)) {
+                    $t = ('' + $item).Trim()
+                    if ($t -match '^\d+(\s*-\s*\d+)?$') { $list += ($t -replace '\s+', '') }
+                }
+                if ($k -eq 'allow') { $o.Allow = $list } else { $o.Block = $list }
+            }
+        }
+    } catch { }
+    return $o
+}
+
 # 防火墙规则的"配置指纹"：配置没变且上次比对一致时，启动脚本可以跳过重复比对（省 20–40 秒）
-# 在用端口也进指纹：有新服务起停时重新比对一次，避让名单才会更新
+# 在用端口也进指纹：有新服务起停时重新比对一次，避让名单才会更新（仅端口段机制开启时参与）
+# 手动名单文件也进指纹：防火墙页改了开关/名单，下次启动会自动重新比对
 function Get-RelayFirewallFingerprint {
-    param($Config)
+    param($Config, [string]$Root = $PSScriptRoot)
     if (-not $Config -or $Config.Error) { return '' }
     if (-not $Config.Firewall.Enabled) { return 'disabled' }
-    $ports = @(Get-RelayFirewallPorts -Config $Config)
-    $used  = @(Get-UsedListenPorts $Config.Firewall.LocalAddress | Where-Object { $ports -notcontains $_ })
-    $udp = 'udp=0'
-    if ($Config.Firewall.BlockUdp -ne $false) { $udp = 'udp=1' }
-    return ($Config.Firewall.LocalAddress + '|' + $Config.Firewall.RemoteAddress + '|' + ($ports -join ',') + '|' + $udp + '|used=' + ($used -join ','))
+    $m = Get-RelayFirewallManual -Root $Root
+    # 地址/网段只从 firewall-manual.json 取；缺了就返回空指纹，逼启动脚本重新比对（比对时会报 config-error 让人去补）
+    $local = $m.LocalAddress
+    $remote = $m.RemoteAddress
+    if (-not $local -or -not $remote) { return '' }
+    $ports = @(Get-RelayFirewallPorts -Config $Config -LocalAddress $local)
+    $blockUdp = if ($null -ne $m.BlockUdp) { [bool]$m.BlockUdp } else { $true }
+    $udp = if ($blockUdp -ne $false) { 'udp=1' } else { 'udp=0' }
+    $sw = if ($m.Enabled -ne $null) { [bool]$m.Enabled } else { $true }
+    $base = $local + '|' + $remote + '|' + ($ports -join ',') + '|' + $udp
+    if (-not $sw) {
+        # 总开关关：目标规则只剩反代端口 Allow，指纹不需要在用端口（保持跨开机稳定）
+        return ($base + '|sw=0')
+    }
+    $blk = if ($m.BlockUnused -ne $null) { [bool]$m.BlockUnused } else { $false }
+    if (-not $blk) {
+        return ($base + '|sw=1|blk=0|ma=' + (@($m.Allow) -join ',') + '|mb=' + (@($m.Block) -join ','))
+    }
+    $used  = @(Get-UsedListenPorts $local | Where-Object { $ports -notcontains $_ })
+    return ($base + '|sw=1|blk=1|used=' + ($used -join ',') + '|ma=' + (@($m.Allow) -join ',') + '|mb=' + (@($m.Block) -join ','))
 }

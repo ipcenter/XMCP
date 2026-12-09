@@ -2,7 +2,7 @@
 # 位置无关：所有路径都基于本脚本所在目录
 # 用法：双击 启动XMCP代理.bat，或
 #       powershell -ExecutionPolicy Bypass -File .\start-mcp-relay.ps1
-#       加 -ForceFirewall 可强制重新比对防火墙（配置没变时默认跳过，省 20–40 秒）
+#       加 -ForceFirewall 可强制重读 Windows 系统防火墙的实际规则并与配置对账（配置没变时默认跳过，省 20–40 秒）
 param([switch]$ForceFirewall)
 
 $ErrorActionPreference = 'Stop'

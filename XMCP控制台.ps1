@@ -1,11 +1,11 @@
-﻿﻿# XMCP 反代控制台 —— 单窗口，取代原来的三个 bat
+﻿# XMCP 反代控制台 —— 单窗口，取代原来的三个 bat
 # 用法：双击桌面「XMCP 反代工具」快捷方式（由 XMCP.Relay.exe 启动器隐藏拉起本脚本）；命令行排障可直接跑 XMCP控制台.bat
 # 行为：读 mcp-relay.config.json -> 自动启动/检测连通性 -> 按钮随状态变化
 #       通：按钮显示 "1. 最小化（缩到右下角托盘）"，点一下立即缩托盘，零等待
 #       不通：按钮置灰不可点，必须先点 "重启代理"（= 停一次 + 起一次 + 防火墙同步）
 # 2. 退出关闭：停止反代并退出
 # 说明：配置不热加载，"配置内容"页里改完点"重启代理"才会保存并重启生效。
-# 顶部 tab：状态 / 配置格式 / 配置内容 / 运行日志
+# 顶部 tab：状态 / 防火墙 / 配置格式 / 配置内容 / 运行日志
 # 可选：powershell -File XMCP控制台.ps1 -AutoTray   （检测为通则直接缩到托盘，不弹窗口）
 
 param([switch]$AutoTray, [switch]$BootstrapOnly)
@@ -196,9 +196,7 @@ function Initialize-FirstRun {
   },
   "firewall": {
     "enabled": true,
-    "local_address": "$addr",
-    "remote_address": "$subnet",
-    "_说明": "启动时自动比对：为每个监听在该网卡地址上的端口建放行规则，其余端口用端口段黑名单封掉（有差异才弹一次 UAC）。"
+    "_说明": "只放这一个开关：true = 启动时先把 Windows 系统防火墙里实际存在的规则读出来，和本程序配置对账（有差异才弹一次 UAC）。false = 连读都不读，页面「提交」也一并跳过。本机地址、来源网段、UDP、端口段、黑白名单都不在这里，全部只在 firewall-manual.json（控制台「防火墙」页保存的那份）里保存。"
   },
   "proxies": [
     {
@@ -533,20 +531,8 @@ function Get-StatusText {
     }
 
     [void]$sb.AppendLine($sep)
-    $stateFile = Join-Path $root 'firewall-state.txt'
-    if (Test-Path -LiteralPath $stateFile) {
-        $sl = @(Get-Content -LiteralPath $stateFile -Encoding utf8)
-        $stamp = '未知'
-        if ($sl.Count -gt 0 -and $sl[0] -like '# 生成于*') { $stamp = ($sl[0] -replace '^#\s*生成于\s*', '').Trim() }
-        [void]$sb.AppendLine('[防火墙] 组 XMCP relay   快照: ' + $stamp)
-        foreach ($line in $sl) {
-            if (-not $line) { continue }
-            if ($line.StartsWith('#')) { continue }
-            [void]$sb.AppendLine('  ' + $line.Trim())
-        }
-    } else {
-        [void]$sb.AppendLine('[防火墙] 还没有快照 —— 启动/重启一次代理即生成（firewall-sync.ps1 会写）')
-    }
+    # 防火墙已解耦成独立页签：开关/名单/规则快照都在「防火墙」页管理，这里只留指引和待办提醒
+    [void]$sb.AppendLine('[防火墙] 规则名单与开关已移到「防火墙」页。')
     # 提权更新是后台异步跑的（不再卡启动），这里提醒用户还有一步要手动点
     $pendingFile = Join-Path $root 'firewall-pending.txt'
     if (Test-Path -LiteralPath $pendingFile) {
@@ -1530,6 +1516,69 @@ function Show-Console {
 }
 
 # ---- 顶部 tab：状态 / 配置格式 / 配置内容 / 运行日志 ----
+# 通用「只读阅读框」模板：外层带细边框的 Panel + 内层无边框只读 TextBox，
+# 同一套内边距 (10,8,10,8)、字体 YaHei 9、纵向滚动、自动换行。
+# 使用说明 / 关于软件 / 日志详解 等同类长文本页一律走这里，避免各处手工拼装导致格式不一致。
+# 返回对象：.Panel 外层面板、.Box 内层 TextBox（正文赋给 .Box.Text）。
+function New-ReadingPanel {
+    $panel = New-Object Windows.Forms.Panel
+    $panel.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
+    $panel.BackColor = [Drawing.Color]::White
+    $panel.Padding = New-Object Windows.Forms.Padding(10, 8, 10, 8)
+    $panel.Location = New-Object Drawing.Point(6, 6)
+    $panel.Size = New-Object Drawing.Size(620, 340)
+
+    $box = New-Object Windows.Forms.TextBox
+    $box.Multiline = $true
+    $box.ReadOnly = $true
+    $box.ScrollBars = [Windows.Forms.ScrollBars]::Vertical
+    $box.WordWrap = $true
+    $box.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
+    $box.BackColor = [Drawing.Color]::White
+    $box.BorderStyle = [Windows.Forms.BorderStyle]::None
+    $box.Dock = [Windows.Forms.DockStyle]::Fill
+
+    $panel.Controls.Add($box)
+    return [pscustomobject]@{ Panel = $panel; Box = $box }
+}
+
+# 日志详解正文按分级标题渲染：普通 TextBox 不支持混排字号/加粗，这里用 RichTextBox，
+# 大板块（链路/防火墙日志）11 号加粗深蓝，小节标题（一、… / 【…】）10 号加粗，
+# 事件小标（CONNECT/UPSTREAM/END）9 号加粗，其余正文 9 号常规，方便一眼定位分类。
+function Fill-GuideRich {
+    param($Rt, [string]$Text)
+    if (-not $Rt) { return }
+    $fBody = New-Object Drawing.Font('Microsoft YaHei UI', 9)
+    $fL2  = New-Object Drawing.Font('Microsoft YaHei UI', 9, [Drawing.FontStyle]::Bold)
+    $fL1  = New-Object Drawing.Font('Microsoft YaHei UI', 10, [Drawing.FontStyle]::Bold)
+    $fL0  = New-Object Drawing.Font('Microsoft YaHei UI', 11, [Drawing.FontStyle]::Bold)
+    $cBody = [Drawing.Color]::Black
+    $cL2  = [Drawing.Color]::FromArgb(50, 50, 50)
+    $cL1  = [Drawing.Color]::FromArgb(30, 30, 30)
+    $cL0  = [Drawing.Color]::FromArgb(31, 111, 191)
+    $Rt.Clear()
+    $lines = $Text -split "`r?`n"
+    $first = $true
+    foreach ($line in $lines) {
+        $t = $line.TrimEnd().Trim()
+        if ($t -eq '') { $Rt.AppendText("`r`n"); continue }
+        if (-not $first) { $Rt.AppendText("`r`n") }
+        $first = $false
+        if ($t -match '^(链路日志 · 口径详解|防火墙日志 · 口径详解)') {
+            $Rt.SelectionFont = $fL0; $Rt.SelectionColor = $cL0
+        } elseif ($t -match '^[一二三四五六七八九十]+、' -or $t -match '^【[^】]+】') {
+            $Rt.SelectionFont = $fL1; $Rt.SelectionColor = $cL1
+        } elseif ($t -match '^(CONNECT|UPSTREAM|END)\s') {
+            $Rt.SelectionFont = $fL2; $Rt.SelectionColor = $cL2
+        } else {
+            $Rt.SelectionFont = $fBody; $Rt.SelectionColor = $cBody
+        }
+        $Rt.AppendText($t)
+    }
+    $Rt.SelectionStart = 0
+    $Rt.ScrollToCaret()
+}
+
 # 把压缩成一行的 JSON 排成"每个键一行、缩进 2 格"的样子，方便肉眼检查。
 # 用 python 的 json.dumps（ensure_ascii=False，保留中文）；没有 python 就原样返回。
 # 统一成 CRLF：WinForms 多行文本框只认 CRLF，LF-only 会把几十行挤成一行显示
@@ -1704,14 +1753,16 @@ function Export-ConfigFile {
 
 # 把一个日志文件读成条目：每条带时间戳；没有时间戳的续行沿用上一条的时间
 function Get-LogTailItems {
-    param([string]$Path, [string]$Rx)
+    param([string]$Path, [string]$Rx, [string[]]$Formats = @('yyyy-MM-dd HH:mm:ss'))
     $items = New-Object System.Collections.ArrayList
     if (-not (Test-Path -LiteralPath $Path)) { return @() }
     $lastT = [datetime]::MinValue
     foreach ($l in @(Get-Content -LiteralPath $Path -Encoding utf8 -Tail 120 -ErrorAction SilentlyContinue)) {
         if ($l -match $Rx) {
             $dt = $null
-            try { $dt = [datetime]::ParseExact($Matches[1], 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture) } catch { }
+            foreach ($fmt in $Formats) {
+                try { $dt = [datetime]::ParseExact($Matches[1], $fmt, [Globalization.CultureInfo]::InvariantCulture); break } catch { }
+            }
             if ($dt) { $lastT = $dt }
             [void]$items.Add([pscustomobject]@{ T = $dt; N = $items.Count; Msg = $Matches[2].Trim() })
         } elseif ($l.Trim() -and $l.Trim() -notmatch '^=+$') {
@@ -1734,6 +1785,74 @@ function Format-LogItems {
         [void]$out.Add('[' + $ts + '] ' + $it.Msg)
     }
     return (To-Crlf ($out -join "`n"))
+}
+
+function Update-FwLogView {
+    # 只刷防火墙日志这一个框（提权写入是异步的，切开关/提交后要能马上看到新记录）
+    if (-not $script:txtLogFw) { return }
+    $rxFw = '^\[(\d{1,2}-\d{1,2} \d{1,2}:\d{2}:\d{2})\]\s?(.*)$'
+    $arr = @(Get-LogTailItems -Path (Join-Path $root 'firewall-sync.log') -Rx $rxFw -Formats @('MM-dd HH:mm:ss'))
+    $script:txtLogFw.Text = (Format-LogItems -Items $arr -Head '（最新在最上 · 防火墙 firewall-sync.log · 一条分割线 = 一次比对/写入的开头：线上面那组是本次、线下面那组是上一次 · 最多 60 条）')
+    $script:txtLogFw.SelectionStart = 0
+    $script:txtLogFw.ScrollToCaret()
+}
+
+# 端口搜索：查一个端口在不在名单/规则里。找到就把光标/选区锁在那段文字上并滚到可见位置；
+# 找不到就直接在搜索框里写「不存在」。
+function Search-FwPort {
+    if (-not $script:txtFwSearch) { return }
+    $raw = ('' + $script:txtFwSearch.Text).Trim()
+    # 上次显示「不存在」后再点一次，按上一次的端口重查，不用重新打字
+    if ($raw -eq '不存在' -and $script:fwSearchLast) { $raw = $script:fwSearchLast }
+    if (-not $raw) {
+        if ($script:lblHint) { $script:lblHint.Text = '搜索框是空的：先输入端口号，例如 10000。' }
+        return
+    }
+    if (-not (Test-FwPortToken $raw)) {
+        if ($script:lblHint) { $script:lblHint.Text = '搜索失败：' + $raw + ' 不是端口（要 1-65535，或 a-b 段）。' }
+        return
+    }
+    $tok = ($raw -replace '\s+', '')
+    $script:fwSearchLast = $tok
+    $foundIn = ''
+    # 1) 右栏配置 JSON 优先（名单源头；只认带引号的整串，避免 1000 命中 10000）
+    if ($script:txtFwConfig) {
+        $cfgText = [string]$script:txtFwConfig.Text
+        $rxCfg = New-Object Text.RegularExpressions.Regex ('"' + [regex]::Escape($tok) + '"')
+        $m1 = $rxCfg.Match($cfgText)
+        if ($m1.Success) {
+            try {
+                $script:txtFwConfig.Focus()
+                $script:txtFwConfig.SelectionStart = $m1.Index
+                $script:txtFwConfig.SelectionLength = $m1.Length
+                $script:txtFwConfig.ScrollToCaret()
+                $foundIn = '右栏配置'
+            } catch { }
+        }
+    }
+    # 2) 左栏规则清单（只读）：按整词匹配，段规则里盖住它也算（如 block TCP 8766-10000）
+    if (-not $foundIn -and $script:txtFwRules) {
+        $rulesText = [string]$script:txtFwRules.Text
+        $rxRules = New-Object Text.RegularExpressions.Regex ('(?<![0-9])' + [regex]::Escape($tok) + '(?![0-9])')
+        $m2 = $rxRules.Match($rulesText)
+        if ($m2.Success) {
+            try {
+                $script:txtFwRules.Focus()
+                $script:txtFwRules.SelectionStart = $m2.Index
+                $script:txtFwRules.SelectionLength = $m2.Length
+                $script:txtFwRules.ScrollToCaret()
+                $foundIn = '左侧规则清单'
+            } catch { }
+        }
+    }
+    if ($foundIn) {
+        if ($script:lblHint) { $script:lblHint.Text = '找到端口 ' + $tok + '：在' + $foundIn + '里，光标已移过去。' }
+        Write-UiLog ('firewall search port=' + $tok + ' found=' + $foundIn)
+    } else {
+        $script:txtFwSearch.Text = '不存在'
+        if ($script:lblHint) { $script:lblHint.Text = '端口 ' + $tok + ' 不在名单、也不在当前规则里。' }
+        Write-UiLog ('firewall search port=' + $tok + ' found=none')
+    }
 }
 
 function Update-LogView {
@@ -1760,6 +1879,532 @@ function Update-LogView {
         $script:txtLogTrace.SelectionStart = 0
         $script:txtLogTrace.ScrollToCaret()
     }
+    if ($script:txtLogFw) { Update-FwLogView }
+}
+
+# ---- 防火墙页：手动名单读写 + 视图刷新 + 提权应用 ----
+$fwManualPath = Join-Path $root 'firewall-manual.json'
+$fwSyncPs     = Join-Path $root 'firewall-sync.ps1'
+$script:fwLoading = $false
+$script:suppressFwCfg = $false          # 程序化写配置框时压住 TextChanged
+$script:fwCfgBaseline = $null           # 上次渲染的配置文本，用来判断用户是否正在编辑
+
+function Get-FwCfgKey($t) {
+    # 比较配置框文本用：RichTextBox 取回来的换行是 LF，回写时给的是 CRLF，
+    # 直接逐字符比会永远判成「改过」，所以统一换行符、去掉末尾空白再比
+    return (([string]$t) -replace "`r`n", "`n").TrimEnd()
+}
+
+function Reset-RtbScrollTop($rtb) {
+    # RichTextBox 被程序改过尺寸/文本后会残留纵向滚动偏移，首行会贴着上边框被切掉半行。
+    # ScrollToCaret 压不回去（光标本来就在第一行），必须直接发 EM_SETSCROLLPOS 归零。
+    if (-not $rtb) { return }
+    try {
+        if (-not ('XMCP.Native' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace XMCP {
+    public struct Pnt { public int X; public int Y; }
+    public static class Native {
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref Pnt lParam);
+    }
+}
+'@
+        }
+        $pt = New-Object XMCP.Pnt
+        $pt.X = 0
+        $pt.Y = 0
+        [void][XMCP.Native]::SendMessage($rtb.Handle, 0x04DE, [IntPtr]::Zero, [ref]$pt)
+    } catch { }
+}
+
+function Get-FirewallManualObj {
+    # 读 firewall-manual.json（防火墙页的独立配置文件，不动 mcp-relay.config.json，主配置注释不会丢）。
+    # 防火墙参数只存这一处：主配置里不再写 local_address / remote_address / block_udp / block_unused_ports。
+    # 文件不存在时按本机环境给一组初值（真正落盘由 Ensure-FirewallManual 负责）。
+    $o = [pscustomobject]@{
+        enabled            = $true
+        local_address      = ''
+        remote_address     = ''
+        block_udp          = $true
+        block_unused_ports = $false
+        allow              = @()
+        block              = @()
+    }
+    if (-not $o.local_address) {
+        $addr = Get-DefaultListenAddress
+        if ($addr -match '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
+            $o.local_address  = $addr
+            $o.remote_address = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0/24"
+        }
+    }
+    try {
+        if (Test-Path -LiteralPath $fwManualPath) {
+            $raw = Get-Content -LiteralPath $fwManualPath -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($raw.PSObject.Properties['enabled'] -and $null -ne $raw.enabled) { $o.enabled = [bool]$raw.enabled }
+            if ($raw.PSObject.Properties['block_unused_ports'] -and $null -ne $raw.block_unused_ports) { $o.block_unused_ports = [bool]$raw.block_unused_ports }
+            if ($raw.PSObject.Properties['local_address'] -and $raw.local_address) { $o.local_address = [string]$raw.local_address }
+            if ($raw.PSObject.Properties['remote_address'] -and $raw.remote_address) { $o.remote_address = [string]$raw.remote_address }
+            if ($raw.PSObject.Properties['block_udp'] -and $null -ne $raw.block_udp) { $o.block_udp = [bool]$raw.block_udp }
+            if ($raw.PSObject.Properties['allow'] -and $raw.allow) { $o.allow = @($raw.allow | ForEach-Object { ('' + $_).Trim() }) }
+            if ($raw.PSObject.Properties['block'] -and $raw.block) { $o.block = @($raw.block | ForEach-Object { ('' + $_).Trim() }) }
+        }
+    } catch { }
+    return $o
+}
+
+function Save-FirewallManualObj($o) {
+    try {
+        $json = $o | ConvertTo-Json
+        [IO.File]::WriteAllText($fwManualPath, $json + "`r`n", (New-Object Text.UTF8Encoding($false)))
+        return $true
+    } catch {
+        Write-UiLog ('firewall-manual.json save failed: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Ensure-FirewallManual {
+    # 防火墙参数只有一份真源：文件不在就按本机环境生成一份，
+    # 这样"主配置里再存一份地址"就彻底没必要了（防火墙同步缺字段会直接报 config-error 让人来补）。
+    if (Test-Path -LiteralPath $fwManualPath) { return }
+    $o = [pscustomobject]@{
+        enabled            = $true
+        local_address      = ''
+        remote_address     = ''
+        block_udp          = $true
+        block_unused_ports = $false
+        allow              = @()
+        block              = @()
+    }
+    $addr = Get-DefaultListenAddress
+    if ($addr -match '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
+        $o.local_address  = $addr
+        $o.remote_address = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0/24"
+    }
+    if (Save-FirewallManualObj $o) {
+        Write-UiLog ('firewall-manual.json generated: local=' + $o.local_address + ' remote=' + $o.remote_address)
+    }
+}
+
+function Invoke-FirewallApply {
+    # 与 start-mcp-relay.ps1 同一套后台提权：写待办标记 -> UAC -> 隐藏窗口跑 -Apply
+    try {
+        [IO.File]::WriteAllText((Join-Path $root 'firewall-pending.txt'), (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), (New-Object Text.UTF8Encoding($false)))
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $fwSyncPs + '"'), '-Apply'
+        ) | Out-Null
+        return $true
+    } catch {
+        try { Remove-Item -LiteralPath (Join-Path $root 'firewall-pending.txt') -Force -ErrorAction SilentlyContinue } catch { }
+        Write-UiLog ('firewall apply cancelled: ' + $_.Exception.Message)
+        return $false
+    }
+}
+
+function Refresh-FwLogSoon {
+    # 提权进程要等 UAC 点[是]之后才开始写日志，整组重建要十几秒：
+    # 立刻刷一次（START 行/分隔线尽快出现），之后 4 秒一刷、共刷 6 次（约 24 秒窗口），
+    # 覆盖「UAC 确认 → SYNC → APPLY → CREATED → DONE」整个过程，不用等 15 秒状态轮询、也不用手点刷新。
+    try {
+        if ($script:txtLogFw -and $script:tabs -and $script:tabs.SelectedTab -eq $script:tabLog -and
+            $script:logTabs -and $script:logTabs.SelectedTab.Text -eq '防火墙日志') { Update-FwLogView }
+    } catch { }
+    try {
+        if (-not $script:fwLogOnceTimer) {
+            $script:fwLogOnceTimer = New-Object Windows.Forms.Timer
+            $script:fwLogOnceTimer.Interval = 4000
+            $script:fwLogOnceTimer.add_Tick({
+                try {
+                    if ($script:tabs -and $script:tabs.SelectedTab -eq $script:tabLog -and
+                        $script:logTabs -and $script:logTabs.SelectedTab.Text -eq '防火墙日志') { Update-FwLogView }
+                } catch { }
+                $script:fwLogTicks--
+                if ($script:fwLogTicks -le 0) { try { $script:fwLogOnceTimer.Stop() } catch { } }
+            })
+        }
+        $script:fwLogTicks = 6
+        $script:fwLogOnceTimer.Stop()
+        $script:fwLogOnceTimer.Start()
+    } catch { }
+}
+
+function Update-FirewallView {
+    if (-not $script:txtFwRules) { return }
+    $sb = New-Object System.Text.StringBuilder
+    $m = Get-FirewallManualObj
+    [void]$sb.AppendLine('总开关: ' + $(if ($m.enabled) { '开（黑白名单生效）' } else { '关（名单全部不生效，只保留反代端口放行）' }))
+    [void]$sb.AppendLine('端口段白名单: ' + $(if ($m.block_unused_ports) { '开（未使用端口整段拦截，避让在用端口）' } else { '关' }))
+    $allowList = @($m.allow)
+    $blockList = @($m.block)
+    [void]$sb.AppendLine('手动白名单: ' + $(if ($allowList.Count) { ($allowList -join ', ') } else { '（无）' }))
+    # 历史配置里可能同一个端口两边都有（Block 优先，那条 Allow 实际白写）——在这里点出来
+    $dup = @($blockList | Where-Object { $allowList -contains $_ })
+    $blockTxt = if ($blockList.Count) { (@($blockList | ForEach-Object { $p = $_; if ($dup -contains $p) { $p + '（与白名单重复，不生效）' } else { $p } }) -join ', ') } else { '（无）' }
+    [void]$sb.AppendLine('手动黑名单: ' + $blockTxt)
+    if ($dup.Count) { [void]$sb.AppendLine('（同一个端口只能挂一边：下次提交/导入会自动按最后操作消掉 ' + ($dup -join ', ') + ' 的那一边。）') }
+    [void]$sb.AppendLine('')
+    try {
+        $rules = @(Get-NetFirewallRule -Group 'XMCP relay' -ErrorAction SilentlyContinue)
+        if ($rules.Count -eq 0) {
+            [void]$sb.AppendLine('当前规则:（组 XMCP relay 还没有规则 —— 重启一次代理，或在上面切换开关/提交名单生成）')
+        } else {
+            [void]$sb.AppendLine('当前规则 组 XMCP relay（' + $rules.Count + ' 条）:')
+            foreach ($r in ($rules | Sort-Object DisplayName)) {
+                $tag = if ('' + $r.Action -eq 'Allow') { '[放行]' } else { '[拦截]' }
+                $off = if ('' + $r.Enabled -eq 'False') { '  （已停用）' } else { '' }
+                [void]$sb.AppendLine('  ' + $tag + ' ' + $r.DisplayName + $off)
+            }
+        }
+    } catch {
+        [void]$sb.AppendLine('当前规则: 读取失败 ' + $_.Exception.Message)
+    }
+    $script:txtFwRules.Text = To-Crlf $sb.ToString()
+    try {
+        $script:txtFwRules.SelectionStart = 0
+        $script:txtFwRules.SelectionLength = 0
+    } catch { }
+    Reset-RtbScrollTop $script:txtFwRules
+    Render-FirewallConfigBox
+}
+
+# ---- 右侧防火墙配置视图：镜像 firewall-manual.json（这份文件本身就能直接手写配置）----
+function Get-FirewallConfigObj {
+    $m = Get-FirewallManualObj
+    [pscustomobject]@{
+        enabled            = [bool]$m.enabled
+        local_address      = [string]$m.local_address
+        remote_address     = [string]$m.remote_address
+        block_udp          = [bool]$m.block_udp
+        block_unused_ports = [bool]$m.block_unused_ports
+        allow              = @($m.allow)
+        block              = @($m.block)
+    }
+}
+
+function Update-FwCfgLabel {
+    param([bool]$Dirty, [int]$AvailW = 0)
+    if (-not $script:lblFwCfg) { return }
+    # 标题按可用宽度实测选长短：宽了就写全名，窄了逐级缩短，绝不越界压到右上角按钮
+    if ($AvailW -le 0) { $AvailW = $script:lblFwCfg.Width }
+    $f = if ($script:lblFwCfg.Font) { $script:lblFwCfg.Font } else { New-Object Drawing.Font('Microsoft YaHei UI', 9) }
+    $sfx = if ($Dirty) { '  *未提交' } else { '' }
+    $cands = @(
+        '防火墙配置（firewall-manual.json）',
+        '防火墙配置（manual.json）',
+        '防火墙配置（manual）',
+        '防火墙配置'
+    )
+    $pick = ''
+    foreach ($c in $cands) {
+        $w = [Windows.Forms.TextRenderer]::MeasureText(($c + $sfx), $f,
+             (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width + 4
+        if ($w -le $AvailW) { $pick = $c + $sfx; break }
+    }
+    if (-not $pick) {
+        # 实在放不下：优先保住「未提交」这个状态标记，标题退到最短形态
+        $pick = if ($Dirty) { '配置 *未提交' } else { '防火墙配置' }
+    }
+    $script:lblFwCfg.Text = $pick
+}
+
+function Render-FirewallConfigBox {
+    param([switch]$Force)
+    if (-not $script:txtFwConfig) { return }
+    # 用户手改过（内容与上次渲染的基线不一致）就不覆盖，
+    # 否则后台 15 秒轮询 / 切页刷新会把正在编辑的内容冲掉
+    if (-not $Force) {
+        $cur = [string]$script:txtFwConfig.Text
+        if ($null -ne $script:fwCfgBaseline -and (Get-FwCfgKey $cur) -ne (Get-FwCfgKey $script:fwCfgBaseline)) { return }
+    }
+    $text = To-Crlf (Get-FirewallConfigObj | ConvertTo-Json -Depth 4)
+    $script:suppressFwCfg = $true
+    $script:txtFwConfig.Text = $text
+    $script:suppressFwCfg = $false
+    $script:fwCfgBaseline = $text
+    Update-FwCfgLabel $false
+}
+
+function Test-FwPortToken($t) {
+    if ($t -match '^\d+$') { $n = [int]$t; return ($n -ge 1 -and $n -le 65535) }
+    if ($t -match '^(\d+)-(\d+)$') { $a = [int]$Matches[1]; $b = [int]$Matches[2]; return ($a -ge 1 -and $b -le 65535 -and $a -le $b) }
+    return $false
+}
+
+# 地址校验：本机地址要 A.B.C.D；来源网段要 A.B.C.D 或 A.B.C.D/前缀
+function Test-FwAddress($s, [switch]$AllowCidr) {
+    $s = ('' + $s).Trim()
+    if ($s -match '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$') {
+        foreach ($g in 1..4) { if ([int]$Matches[$g] -gt 255) { return $false } }
+        return $true
+    }
+    if ($AllowCidr -and $s -match '^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})/\d{1,2}$') {
+        $parts = $s.Split('/')
+        if ([int]$parts[1] -lt 1 -or [int]$parts[1] -gt 32) { return $false }
+        $oct = $parts[0].Split('.')
+        foreach ($o in $oct) { if ([int]$o -gt 255) { return $false } }
+        return $true
+    }
+    return $false
+}
+
+# 把一份已解析的防火墙配置对象：校验 -> 并入 manual 文件 -> 保存 -> 刷新开关/清单/视图 -> 提权写入
+# 端口互斥：同一个端口不能同时挂在白名单和黑名单里（Windows 里 Block 优先，两边都写等于那条 Allow 白写）。
+# 谁赢按「最后一次操作」判：
+#   Prefer='allow'  -> 这次是往白名单加，白名单赢，黑名单里的同端口剔掉
+#   Prefer='block'  -> 这次是往黑名单加，黑名单赢，白名单里的同端口剔掉
+#   Prefer='auto'   -> 直接改 JSON / 导入文件，看不出先后，就用新旧名单 diff 推断：
+#                      原来只在黑名单、现在白名单也有了 -> 认为这次是「转白」，白名单赢；
+#                      原来只在白名单、现在黑名单也有了 -> 认为这次是「转黑」，黑名单赢；
+#                      其余（本来就两边都有 / 一次同时写了两边）按白名单赢，避免把自己端口锁死。
+function Resolve-FwPortConflict {
+    param($Allow, $Block, [string]$Prefer = 'allow', $OldAllow = @(), $OldBlock = @())
+    $a = @($Allow | ForEach-Object { ('' + $_).Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+    $b = @($Block | ForEach-Object { ('' + $_).Trim() } | Where-Object { $_ } | Sort-Object -Unique)
+    $oA = @($OldAllow | ForEach-Object { ('' + $_).Trim() } | Where-Object { $_ })
+    $oB = @($OldBlock | ForEach-Object { ('' + $_).Trim() } | Where-Object { $_ })
+    $removed = @()
+    foreach ($p in @($a | Where-Object { $b -contains $_ })) {
+        $winner = 'allow'
+        if ($Prefer -eq 'block') {
+            $winner = 'block'
+        } elseif ($Prefer -eq 'allow') {
+            $winner = 'allow'
+        } else {
+            $wasAllow = ($oA -contains $p)
+            $wasBlock = ($oB -contains $p)
+            if ($wasBlock -and -not $wasAllow) { $winner = 'allow' }
+            elseif ($wasAllow -and -not $wasBlock) { $winner = 'block' }
+            else { $winner = 'allow' }
+        }
+        if ($winner -eq 'allow') {
+            $b = @($b | Where-Object { $_ -ne $p })
+            $removed += ('黑名单 ' + $p)
+        } else {
+            $a = @($a | Where-Object { $_ -ne $p })
+            $removed += ('白名单 ' + $p)
+        }
+    }
+    return [pscustomobject]@{ Allow = @($a); Block = @($b); Removed = @($removed) }
+}
+
+# 返回 $true 表示已保存（$SourceLabel 只用于提示语和日志，标明来源）
+function Save-FirewallConfigFromJson($raw, [string]$SourceLabel, [string]$PortPrefer = 'allow') {
+    # 端口名单校验（allow/block 都要合法）
+    $newAllow = @(); $newBlock = @(); $bad = @()
+    foreach ($k in @('allow', 'block')) {
+        $v = $raw.PSObject.Properties[$k]
+        if (-not $v -or -not $v.Value) { continue }
+        foreach ($item in @($v.Value)) {
+            $t = ('' + $item).Trim()
+            if (Test-FwPortToken $t) {
+                $clean = $t -replace '\s+', ''
+                if ($k -eq 'allow') { $newAllow += $clean } else { $newBlock += $clean }
+            } else { $bad += $t }
+        }
+    }
+    if ($bad.Count -gt 0) {
+        # 校验错误只写页面上的提示行，不弹模态框（免得每次改错都要人点一下）
+        $script:lblHint.Text = '保存失败：这些端口没认出来 ' + ($bad -join ', ') + ' —— 端口要 1-65535，或 a-b 段（a≤b）。文件没动。'
+        return $false
+    }
+    # 地址校验：写了就必须合法（本机地址要完整 IP，来源网段可带 /前缀）
+    $newLocal = $null; $newRemote = $null
+    if ($raw.PSObject.Properties['local_address'] -and $raw.local_address) {
+        $newLocal = ('' + $raw.local_address).Trim()
+        if (-not (Test-FwAddress $newLocal)) {
+            $script:lblHint.Text = '保存失败：local_address 不是合法 IPv4 地址: ' + $newLocal
+            return $false
+        }
+    }
+    if ($raw.PSObject.Properties['remote_address'] -and $raw.remote_address) {
+        $newRemote = ('' + $raw.remote_address).Trim()
+        if (-not (Test-FwAddress $newRemote -AllowCidr)) {
+            $script:lblHint.Text = '保存失败：remote_address 不是合法网段（要 A.B.C.D 或 A.B.C.D/前缀）: ' + $newRemote
+            return $false
+        }
+    }
+
+    # 端口互斥：同一个端口不许两边都挂（谁赢按最后一次操作判，改 JSON/导入用新旧名单 diff 推断）
+    $oldM = Get-FirewallManualObj
+    $mx = Resolve-FwPortConflict -Allow $newAllow -Block $newBlock -Prefer $PortPrefer -OldAllow @($oldM.allow) -OldBlock @($oldM.block)
+    $conflictNote = ''
+    if (@($mx.Removed).Count -gt 0) {
+        $conflictNote = '同端口互斥，已自动取消 ' + (@($mx.Removed) -join '、') + '；'
+    }
+
+    $m = Get-FirewallManualObj
+    if ($raw.PSObject.Properties['enabled'] -and $null -ne $raw.enabled) { $m.enabled = [bool]$raw.enabled }
+    if ($raw.PSObject.Properties['block_unused_ports'] -and $null -ne $raw.block_unused_ports) { $m.block_unused_ports = [bool]$raw.block_unused_ports }
+    if ($null -ne $newLocal) { $m.local_address = $newLocal }
+    if ($null -ne $newRemote) { $m.remote_address = $newRemote }
+    if ($raw.PSObject.Properties['block_udp'] -and $null -ne $raw.block_udp) { $m.block_udp = [bool]$raw.block_udp }
+    $m.allow = @($mx.Allow | Sort-Object -Unique)
+    $m.block = @($mx.Block | Sort-Object -Unique)
+    if (-not (Save-FirewallManualObj $m)) {
+        $script:lblHint.Text = '防火墙配置保存失败，看「运行日志 -> 控制台日志」。'
+        return $false
+    }
+    # 同步左侧开关状态（fwLoading 压住事件，避免刚载入就触发提权）
+    $script:fwLoading = $true
+    $script:chkFwEnabled.Checked = [bool]$m.enabled
+    $script:chkFwBlockUnused.Checked = [bool]$m.block_unused_ports
+    $script:chkFwBlockUnused.Enabled = [bool]$m.enabled
+    $script:fwLoading = $false
+    Render-FirewallConfigBox -Force        # 规范化重排后回写，清掉用户编辑痕迹
+    Update-FirewallView
+    $lstA = if (@($m.allow).Count) { @($m.allow) -join ', ' } else { '（无）' }
+    $lstB = if (@($m.block).Count) { @($m.block) -join ', ' } else { '（无）' }
+    if ($m.enabled) {
+        if (Invoke-FirewallApply) {
+            $script:lblHint.Text = $conflictNote + $SourceLabel + '已保存: 白名单 ' + $lstA + '；黑名单 ' + $lstB + '，正在提权写入规则（UAC 点[是]）。'
+            Refresh-FwLogSoon
+        } else {
+            $script:lblHint.Text = $conflictNote + $SourceLabel + '已保存，但提权被取消；下次重启代理时生效。'
+        }
+    } else {
+        $script:lblHint.Text = $conflictNote + $SourceLabel + '已保存；总开关当前是关的，打开后名单才生效。'
+    }
+    Write-UiLog ('firewall config saved (' + $SourceLabel + '): allow=' + ($m.allow -join ',') + ' block=' + ($m.block -join ',') + ' local=' + $m.local_address + ' remote=' + $m.remote_address)
+    return $true
+}
+
+# 底部「提交」的处理：端口框有内容就先并入框内名单，再解析框内 JSON -> 校验 -> 保存 -> 提权写入
+#   1. 底部端口输入框有内容时，先按白/黑名单选择并入框内对应名单（原来单独的「提交」并进来）
+#   2. 再解析框内 JSON -> 校验 -> 保存 -> 提权写入
+function Save-FirewallConfigFromBox {
+    if (-not $script:txtFwConfig) { return }
+    $txt = [string]$script:txtFwConfig.Text
+    if (-not $txt -or -not $txt.Trim()) {
+        $script:lblHint.Text = '右侧配置框是空的，没有可保存的内容。'
+        return
+    }
+    $raw = $null
+    try {
+        $raw = $txt | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        $msg = $_.Exception.Message
+        $script:lblHint.Text = 'JSON 格式有误，没有保存，文件也没动：' + $msg
+        return
+    }
+    if ($null -eq $raw -or $raw -isnot [pscustomobject]) {
+        $script:lblHint.Text = '配置要是一个 JSON 对象（花括号开头），未保存。'
+        return
+    }
+
+    # ---- 第一步：底部端口框里的端口先并入名单（合并自原「提交」按钮）----
+    $portRaw = ''
+    if ($script:txtFwPort) { $portRaw = [string]$script:txtFwPort.Text.Trim() }
+    $portNote = ''
+    $portPrefer = 'auto'
+    if ($portRaw) {
+        $tokens = @($portRaw -split '[,，;；、\s]+' | Where-Object { $_ })
+        $okPorts = @(); $badPorts = @()
+        foreach ($t in $tokens) {
+            if (Test-FwPortToken $t) { $okPorts += ($t -replace '\s+', '') } else { $badPorts += $t }
+        }
+        if ($badPorts.Count -gt 0) {
+            $script:lblHint.Text = '没保存：这些端口没认出来 ' + ($badPorts -join ', ') + ' —— 端口要 1-65535，或 a-b 段（a≤b）。文件没动。'
+            return
+        }
+        $listName = if ($script:rbFwAllow.Checked) { 'allow' } else { 'block' }
+        $portPrefer = $listName          # 以这次的选择为准：加白就让白名单赢，加黑就让黑名单赢
+        $cur = @()
+        $prop = $raw.PSObject.Properties[$listName]
+        if ($prop -and $prop.Value) { $cur = @($prop.Value | ForEach-Object { ('' + $_).Trim() }) }
+        $added = @()
+        foreach ($p in $okPorts) { if ($cur -notcontains $p) { $cur += $p; $added += $p } }
+        $listText = if ($listName -eq 'allow') { '白名单' } else { '黑名单' }
+        $otherName = if ($listName -eq 'allow') { 'block' } else { 'allow' }
+        $otherText = if ($otherName -eq 'allow') { '白名单' } else { '黑名单' }
+        # 互斥：加进这一侧的同时，把另一侧的同端口删掉（同一个端口不许两边都挂）
+        $other = @()
+        $op = $raw.PSObject.Properties[$otherName]
+        if ($op -and $op.Value) { $other = @($op.Value | ForEach-Object { ('' + $_).Trim() }) }
+        $moved = @($okPorts | Where-Object { $other -contains $_ })
+        if ($moved.Count -gt 0) {
+            $other = @($other | Where-Object { $okPorts -notcontains $_ })
+            $raw | Add-Member -NotePropertyName $otherName -NotePropertyValue @($other | Sort-Object -Unique) -Force
+        }
+        if ($added.Count -gt 0) {
+            $raw | Add-Member -NotePropertyName $listName -NotePropertyValue @($cur | Sort-Object -Unique) -Force
+            $portNote = '已加入' + $listText + ': ' + ($added -join ', ') + '；'
+        } else {
+            $portNote = '这些端口已经在' + $listText + '里：' + ($okPorts -join ', ') + '；'
+        }
+        if ($moved.Count -gt 0) {
+            $portNote = $portNote + '并从' + $otherText + '移除同端口: ' + ($moved -join ', ') + '；'
+        }
+        if ($added.Count -gt 0 -or $moved.Count -gt 0) {
+            # 先把并入后的样子回写到框里，让人看得见这次改了什么
+            $script:suppressFwCfg = $true
+            $script:txtFwConfig.Text = To-Crlf ($raw | ConvertTo-Json -Depth 4)
+            $script:suppressFwCfg = $false
+        }
+    }
+
+    # ---- 第二步：整份配置校验 + 保存 + 提权写入 ----
+    $saved = Save-FirewallConfigFromJson $raw '防火墙配置（右侧编辑）' $portPrefer
+    if ($saved) {
+        if ($portNote) { $script:lblHint.Text = $portNote + $script:lblHint.Text }
+        if ($portRaw) { $script:txtFwPort.Text = '' }   # 加入了就清空端口框
+    }
+}
+
+# 导入一份防火墙配置 JSON：读文件 -> 解析 -> 校验保存 -> 提权写入
+function Import-FirewallConfig {
+    $dlg = New-Object Windows.Forms.OpenFileDialog
+    $dlg.Title = '导入防火墙配置'
+    $dlg.InitialDirectory = $root
+    $dlg.Filter = 'JSON 配置 (*.json)|*.json|所有文件 (*.*)|*.*'
+    $dlg.FileName = 'firewall-manual.json'
+    if ($dlg.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
+    $path = $dlg.FileName
+    $raw = $null
+    try {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        $txt = (New-Object Text.UTF8Encoding($false)).GetString($bytes)
+        if ($txt.Length -gt 0 -and [int][char]$txt[0] -eq 65279) { $txt = $txt.Substring(1) }
+        $raw = $txt | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        $script:lblHint.Text = '导入失败，文件读取或解析出错：' + $_.Exception.Message
+        return
+    }
+    if ($null -eq $raw -or $raw -isnot [pscustomobject]) {
+        $script:lblHint.Text = '导入失败：配置要是一个 JSON 对象（花括号开头）。'
+        return
+    }
+    if (Save-FirewallConfigFromJson $raw '导入的防火墙配置' 'auto') {
+        Write-UiLog ('firewall config imported from ' + $path)
+    }
+}
+
+# 导出当前防火墙配置到文件（保存对话框选路径，点保存即写盘）
+function Export-FirewallConfig {
+    if (-not $script:txtFwConfig) { return }
+    $txt = [string]$script:txtFwConfig.Text
+    if (-not $txt -or -not $txt.Trim()) {
+        $script:lblHint.Text = '配置内容是空的，没有可导出的内容。'
+        return
+    }
+    $dlg = New-Object Windows.Forms.SaveFileDialog
+    $dlg.Title = '导出当前防火墙配置到文件'
+    $dlg.InitialDirectory = $root
+    $dlg.Filter = 'JSON 配置 (*.json)|*.json|所有文件 (*.*)|*.*'
+    $dlg.FileName = 'firewall-manual.json'
+    $dlg.OverwritePrompt = $true
+    if ($dlg.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { return }
+    $path = $dlg.FileName
+    try {
+        [IO.File]::WriteAllText($path, (To-Crlf $txt), (New-Object Text.UTF8Encoding($false)))
+    } catch {
+        $script:lblHint.Text = '导出失败：' + $_.Exception.Message
+        return
+    }
+    $script:lblHint.Text = '已导出防火墙配置到: ' + $path
+    Write-UiLog ('firewall config exported to ' + $path)
 }
 
 function Open-LogFile {
@@ -2086,12 +2731,21 @@ Write-UiLog ('t=' + [Math]::Round($script:sw.Elapsed.TotalSeconds, 1) + 's singl
 
 # ---- 窗口 ----
 $form = New-Object Windows.Forms.Form
-$form.Text = 'XMCP 反代工具 - 极客盟技术组'
-$form.ClientSize = New-Object Drawing.Size(680, 648)   # 默认高度比原来 540 高 20%（540 -> 648）
+$form.Text = 'XMCP 反代工具 - 极客盟技术部'
+$form.ClientSize = New-Object Drawing.Size(824, 648)   # 默认宽度按「8 个顶部 tab 刚好排开」定
 $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
 $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::Sizable
 $form.MaximizeBox = $true
-$form.MinimumSize = New-Object Drawing.Size(700, 600)
+# 最小尺寸不许小于顶部 8 个 tab（每个 96 宽，Fixed 模式）排开所需的宽度：
+# 否则一拖窄 tab 文字就被截掉（"使用说…"），防火墙底部那行也会挤到一起。
+# 顶部 tab 条：12 左边距 + 8×96 + 20 右边距 = 800 客户端宽；高度按内容留 600。
+try {
+    $bw = $form.Width - $form.ClientSize.Width
+    $bh = $form.Height - $form.ClientSize.Height
+    $form.MinimumSize = New-Object Drawing.Size((12 + 8 * 96 + 20 + $bw), (600 + $bh))
+} catch {
+    $form.MinimumSize = New-Object Drawing.Size(820, 640)
+}
 $form.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
 $script:form = $form
 
@@ -2231,6 +2885,244 @@ function New-HintPanel {
     $outer.Controls.Add($inner)
     return $outer
 }
+function Measure-HintHeight($Label, [int]$Width) {
+    # 说明框高度按文字实测（换行后的真实高度 + 内外边距），不再写死 72/54，长文案也不会被边框切掉
+    $boxW = [Math]::Max(120, $Width - 2 - 20)   # 外框 1px×2 + inner 左右 padding 10×2
+    $flags = [Windows.Forms.TextFormatFlags]::WordBreak -bor [Windows.Forms.TextFormatFlags]::NoPadding
+    $h = [Windows.Forms.TextRenderer]::MeasureText($Label.Text, $Label.Font, (New-Object Drawing.Size($boxW, 2000)), $flags).Height
+    return ($h + 5 * 2 + 2 + 2)                  # inner 上下 padding 5×2 + 外框 2 + 余量 2
+}
+
+# --- tab 2：防火墙（从状态页解耦出来的独立板块）---
+$tabFw = New-Object Windows.Forms.TabPage
+$tabFw.Text = '防火墙'
+$tabFw.Padding = New-Object Windows.Forms.Padding(3)
+[void]$tabs.Controls.Add($tabFw)
+$script:tabFw = $tabFw
+
+$lblFw = New-Object Windows.Forms.Label
+$lblFw.Text = "防火墙管控独立在这里：总开关开了，手动白/黑名单才生效（白名单=额外放行端口，黑名单=从 VM 网段拦截端口）；总开关关了，名单全部不生效，只保留反代监听端口的放行规则。「端口段白名单」开着才会把未使用端口整段拦掉。左边看规则、右边直接改配置（JSON 可编辑）：改完点底部[提交]，会先把端口框里填的端口并入白/黑名单，再整份校验保存并提权写入（弹 UAC 点[是]）。"
+$lblFw.AutoSize = $false
+$lblFw.TextAlign = [Drawing.ContentAlignment]::TopLeft
+
+$panelFw = New-HintPanel $lblFw 58
+$tabFw.Controls.Add($panelFw)
+$script:panelFw = $panelFw
+$script:lblFw = $lblFw
+
+# 开关行：总开关 + 端口段子开关
+$chkFwEnabled = New-Object Windows.Forms.CheckBox
+$chkFwEnabled.Text = '启用防火墙管控（黑白名单生效）'
+$chkFwEnabled.AutoSize = $true
+$chkFwEnabled.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
+$tabFw.Controls.Add($chkFwEnabled)
+$script:chkFwEnabled = $chkFwEnabled
+
+$chkFwBlockUnused = New-Object Windows.Forms.CheckBox
+$chkFwBlockUnused.Text = '端口段白名单（block_unused_ports）'
+$chkFwBlockUnused.AutoSize = $true
+$chkFwBlockUnused.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
+$tabFw.Controls.Add($chkFwBlockUnused)
+$script:chkFwBlockUnused = $chkFwBlockUnused
+
+# 规则清单（实时读防火墙组 + 名单 + 待办状态），也是「全选复制」在防火墙页的取材框
+# 用多行 TextBox 而不是 RichTextBox：RichEdit 在程序改尺寸后会残留纵向滚动偏移，
+# 首行被顶到上边界外、只露出下半截（换边框/换换行/发 EM_SETSCROLLPOS 都压不回来）
+$txtFwRules = New-Object Windows.Forms.TextBox
+$txtFwRules.Multiline = $true
+$txtFwRules.ReadOnly = $true
+$txtFwRules.ScrollBars = [Windows.Forms.ScrollBars]::Vertical
+$txtFwRules.Font = New-Object Drawing.Font('Consolas', 9)
+$txtFwRules.BackColor = [Drawing.Color]::White
+$txtFwRules.BorderStyle = [Windows.Forms.BorderStyle]::None   # 边框交给外层 Panel 画
+$txtFwRules.Dock = [Windows.Forms.DockStyle]::Fill
+$panelFwRules = New-Object Windows.Forms.Panel
+$panelFwRules.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
+$panelFwRules.BackColor = [Drawing.Color]::White
+$panelFwRules.Padding = New-Object Windows.Forms.Padding(1, 5, 1, 1)   # 顶部多留 4px：TextBox 首行无内边距，跟右栏 RichEdit 的首行基线对齐
+$panelFwRules.Controls.Add($txtFwRules)
+$tabFw.Controls.Add($panelFwRules)
+$script:panelFwRules = $panelFwRules
+$script:txtFwRules = $txtFwRules
+
+# 右侧：防火墙配置 JSON（可直接编辑，改完点底部「提交」；校验不过不落盘）
+$lblFwCfg = New-Object Windows.Forms.Label
+$lblFwCfg.Text = '防火墙配置（firewall-manual.json）'
+$lblFwCfg.AutoSize = $false
+$lblFwCfg.AutoEllipsis = $true
+$lblFwCfg.TextAlign = [Drawing.ContentAlignment]::MiddleLeft
+$lblFwCfg.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
+$tabFw.Controls.Add($lblFwCfg)
+$script:lblFwCfg = $lblFwCfg
+
+$txtFwConfig = New-Object Windows.Forms.RichTextBox
+$txtFwConfig.ReadOnly = $false
+$txtFwConfig.DetectUrls = $false
+$txtFwConfig.BorderStyle = [Windows.Forms.BorderStyle]::None
+$txtFwConfig.ScrollBars = [Windows.Forms.RichTextBoxScrollBars]::Vertical
+$txtFwConfig.WordWrap = $true
+$txtFwConfig.AcceptsTab = $false       # Tab 用来切到「提交」，避免编辑时插进制表符把 JSON 弄乱
+$txtFwConfig.Font = New-Object Drawing.Font('Consolas', 9)
+$txtFwConfig.BackColor = [Drawing.Color]::White
+$txtFwConfig.Dock = [Windows.Forms.DockStyle]::Fill
+$panelFwCfg = New-Object Windows.Forms.Panel
+$panelFwCfg.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
+$panelFwCfg.BackColor = [Drawing.Color]::White
+$panelFwCfg.Padding = New-Object Windows.Forms.Padding(1)
+$panelFwCfg.Controls.Add($txtFwConfig)
+$tabFw.Controls.Add($panelFwCfg)
+$script:panelFwCfg = $panelFwCfg
+$script:txtFwConfig = $txtFwConfig
+
+# 「配置内容」页的导入/导出按钮同一套：AutoSize 让 WinForms 自己按文字+内边距算尺寸高度
+# 注意：保存动作由底部「提交」承担（框里改完 -> 点底部提交 = 保存并应用），这里只留导入/导出
+$btnFwImport = New-Object Windows.Forms.Button
+$btnFwImport.Text = '导入防火墙配置'
+$btnFwImport.AutoSize = $true
+$btnFwImport.AutoSizeMode = [Windows.Forms.AutoSizeMode]::GrowAndShrink
+$btnFwImport.Padding = New-Object Windows.Forms.Padding(4, 2, 4, 2)
+$btnFwImport.add_Click({ Import-FirewallConfig })
+$tabFw.Controls.Add($btnFwImport)
+
+$btnFwExport = New-Object Windows.Forms.Button
+$btnFwExport.Text = '导出防火墙配置'
+$btnFwExport.AutoSize = $true
+$btnFwExport.AutoSizeMode = [Windows.Forms.AutoSizeMode]::GrowAndShrink
+$btnFwExport.Padding = New-Object Windows.Forms.Padding(4, 2, 4, 2)
+$btnFwExport.add_Click({ Export-FirewallConfig })
+$tabFw.Controls.Add($btnFwExport)
+$script:btnFwImport = $btnFwImport
+$script:btnFwExport = $btnFwExport
+
+# 右侧配置框改过（内容与基线不一致）就在标题上标「*未保存」，并在后台刷新时保持不变
+$txtFwConfig.add_TextChanged({
+    if ($script:suppressFwCfg) { return }
+    $dirty = ((Get-FwCfgKey $script:txtFwConfig.Text) -ne (Get-FwCfgKey $script:fwCfgBaseline))
+    Update-FwCfgLabel $dirty
+})
+
+# 底部添加行：端口 + 白/黑名单选择（提交动作在底部「提交」按钮里，写在这里只是为了说明布局）
+$lblFwPort = New-Object Windows.Forms.Label
+$lblFwPort.Text = '端口:'
+$lblFwPort.Location = New-Object Drawing.Point(6, 304)
+$lblFwPort.Size = New-Object Drawing.Size(40, 24)
+$tabFw.Controls.Add($lblFwPort)
+
+$txtFwPort = New-Object Windows.Forms.TextBox
+$txtFwPort.Location = New-Object Drawing.Point(46, 301)
+$txtFwPort.Size = New-Object Drawing.Size(130, 24)
+$txtFwPort.Font = New-Object Drawing.Font('Consolas', 9)
+$tabFw.Controls.Add($txtFwPort)
+$script:txtFwPort = $txtFwPort
+
+$rbFwAllow = New-Object Windows.Forms.RadioButton
+$rbFwAllow.Text = '白名单（放行）'
+$rbFwAllow.Location = New-Object Drawing.Point(136, 302)
+$rbFwAllow.Size = New-Object Drawing.Size(118, 24)
+$rbFwAllow.Checked = $true
+$tabFw.Controls.Add($rbFwAllow)
+$script:rbFwAllow = $rbFwAllow
+
+$rbFwBlock = New-Object Windows.Forms.RadioButton
+$rbFwBlock.Text = '黑名单（拦截）'
+$rbFwBlock.Location = New-Object Drawing.Point(258, 302)
+$rbFwBlock.Size = New-Object Drawing.Size(118, 24)
+$tabFw.Controls.Add($rbFwBlock)
+$script:rbFwBlock = $rbFwBlock
+
+# 底部「提交」：端口框有内容就先并入名单，再把右侧整份配置校验保存 + 提权写入（一个按钮管全部）
+$btnFwSubmit = New-Object Windows.Forms.Button
+$btnFwSubmit.Text = '提交'
+$btnFwSubmit.Location = New-Object Drawing.Point(438, 300)
+$btnFwSubmit.Size = New-Object Drawing.Size(70, 26)
+$btnFwSubmit.add_Click({ Save-FirewallConfigFromBox })
+$tabFw.Controls.Add($btnFwSubmit)
+$script:btnFwSubmit = $btnFwSubmit
+
+$btnFwRefresh = New-Object Windows.Forms.Button
+$btnFwRefresh.Text = '刷新'
+$btnFwRefresh.Location = New-Object Drawing.Point(514, 300)
+$btnFwRefresh.Size = New-Object Drawing.Size(70, 26)
+$tabFw.Controls.Add($btnFwRefresh)
+$script:btnFwRefresh = $btnFwRefresh
+
+# 端口搜索：搜索框 + 搜索按钮（放在底部行「黑名单」右边到「提交」左边那段空档）
+$lblFwSearch = New-Object Windows.Forms.Label
+$lblFwSearch.Text = '端口搜索：'
+$lblFwSearch.AutoSize = $true
+$lblFwSearch.Location = New-Object Drawing.Point(600, 305)
+$tabFw.Controls.Add($lblFwSearch)
+$script:lblFwSearch = $lblFwSearch
+
+$txtFwSearch = New-Object Windows.Forms.TextBox
+$txtFwSearch.Location = New-Object Drawing.Point(660, 301)
+$txtFwSearch.Size = New-Object Drawing.Size(110, 24)
+$txtFwSearch.Font = New-Object Drawing.Font('Consolas', 9)
+$tabFw.Controls.Add($txtFwSearch)
+$script:txtFwSearch = $txtFwSearch
+
+$btnFwSearch = New-Object Windows.Forms.Button
+$btnFwSearch.Text = '搜索'
+$btnFwSearch.Location = New-Object Drawing.Point(776, 300)
+$btnFwSearch.Size = New-Object Drawing.Size(56, 26)
+$btnFwSearch.add_Click({ Search-FwPort })
+$tabFw.Controls.Add($btnFwSearch)
+$script:btnFwSearch = $btnFwSearch
+
+# 搜索框里回车等同于点「搜索」
+$txtFwSearch.add_KeyDown({
+    if ($_.KeyCode -eq [Windows.Forms.Keys]::Enter) {
+        $_.SuppressKeyPress = $true
+        Search-FwPort
+    }
+})
+
+# 两个开关：改 firewall-manual.json（不动主配置文件，注释不会丢），并发起提权写入
+function Set-FirewallSwitches {
+    if ($script:fwLoading) { return }
+    # 子开关可点状态跟总开关走：不管走哪条路径都要同步，否则关一次再开就永远点不动了
+    $script:chkFwBlockUnused.Enabled = $script:chkFwEnabled.Checked
+    $newEnabled = [bool]$script:chkFwEnabled.Checked
+    $newBlockUnused = [bool]$script:chkFwBlockUnused.Checked
+    if (-not $newEnabled) {
+        $newBlockUnused = $false
+        $script:fwLoading = $true
+        $script:chkFwBlockUnused.Checked = $false
+        $script:fwLoading = $false
+    }
+    $m = Get-FirewallManualObj
+    if ($m.enabled -eq $newEnabled -and $m.block_unused_ports -eq $newBlockUnused) {
+        return
+    }
+    $m.enabled = $newEnabled
+    $m.block_unused_ports = $newBlockUnused
+    if (Save-FirewallManualObj $m) {
+        if (Invoke-FirewallApply) {
+            $script:lblHint.Text = if ($newEnabled) { '已开启防火墙管控，正在提权写入规则（UAC 点[是]）。' } else { '已关闭防火墙管控，正在清理名单规则，只保留反代端口放行（UAC 点[是]）。' }
+            Refresh-FwLogSoon
+        } else {
+            $script:lblHint.Text = '提权被取消，设置已保存但还没写入规则；下次重启代理时会再次发起。'
+        }
+        Write-UiLog ('firewall switch -> enabled=' + $newEnabled + ' block_unused_ports=' + $newBlockUnused)
+    }
+    Update-FirewallView
+}
+$chkFwEnabled.add_CheckedChanged({ Set-FirewallSwitches })
+$chkFwBlockUnused.add_CheckedChanged({ Set-FirewallSwitches })
+
+# 刷新：只重读规则清单与配置框（不动文件、不写规则）
+$btnFwRefresh.add_Click({ Update-FirewallView; $script:lblHint.Text = '防火墙规则已重新读取。' })
+
+# 初始状态：读名单文件刷一次开关与清单（fwLoading 压住事件，避免刚载入就触发提权）
+$script:fwLoading = $true
+Ensure-FirewallManual
+$fwInit = Get-FirewallManualObj
+$chkFwEnabled.Checked = [bool]$fwInit.enabled
+$chkFwBlockUnused.Checked = [bool]$fwInit.block_unused_ports
+$chkFwBlockUnused.Enabled = [bool]$fwInit.enabled
+$script:fwLoading = $false
+Update-FirewallView
+
 
 # --- tab 2：配置格式（只读样板）---
 $tabSample = New-Object Windows.Forms.TabPage
@@ -2244,8 +3136,48 @@ $lblSample.AutoSize = $false
 $lblSample.TextAlign = [Drawing.ContentAlignment]::TopLeft
 
 # 说明文字统一套一层灰边框，跟下面的文本框区分开，看起来不那么挤
+# 「配置格式」页里再分两个子 tab：主配置格式 / 防火墙配置格式（跟「运行日志」页的二级 tab 同款做法）
+$fmtTabs = New-Object Windows.Forms.TabControl
+$fmtTabs.Location = New-Object Drawing.Point(6, 4)
+$fmtTabs.Size = New-Object Drawing.Size(620, 340)
+$fmtTabs.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
+$fmtTabs.ItemSize = New-Object Drawing.Size(126, 24)
+$fmtTabs.SizeMode = [Windows.Forms.TabSizeMode]::Fixed
+# 与「运行日志」的二级 tab 同款自绘：选中的那格蓝底白字加粗，未选中灰底黑字
+$fmtTabs.DrawMode = [Windows.Forms.TabDrawMode]::OwnerDrawFixed
+$fmtTabs.add_DrawItem({
+    param($sender, $e)
+    $g = $e.Graphics
+    $rect = $e.Bounds
+    $rf = New-Object Drawing.RectangleF([single]$rect.X, [single]$rect.Y, [single]$rect.Width, [single]$rect.Height)
+    $fmt = New-Object Drawing.StringFormat
+    $fmt.Alignment = [Drawing.StringAlignment]::Center
+    $fmt.LineAlignment = [Drawing.StringAlignment]::Center
+    $text = $sender.TabPages[$e.Index].Text
+    if ($e.Index -eq $sender.SelectedIndex) {
+        $b = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(31, 111, 191))
+        $g.FillRectangle($b, $rect)
+        $b.Dispose()
+        $fb = New-Object Drawing.Font($sender.Font, [Drawing.FontStyle]::Bold)
+        $g.DrawString($text, $fb, [Drawing.Brushes]::White, $rf, $fmt)
+        $fb.Dispose()
+    } else {
+        $g.FillRectangle([Drawing.SystemBrushes]::Control, $rect)
+        $g.DrawString($text, $sender.Font, [Drawing.Brushes]::Black, $rf, $fmt)
+    }
+    $fmt.Dispose()
+})
+$tabSample.Controls.Add($fmtTabs)
+$script:fmtTabs = $fmtTabs
+
+# --- 子 tab 1：主配置格式 ---
+$tabFmtMain = New-Object Windows.Forms.TabPage
+$tabFmtMain.Text = '主配置格式'
+$tabFmtMain.Padding = New-Object Windows.Forms.Padding(3)
+[void]$fmtTabs.Controls.Add($tabFmtMain)
+
 $panelSample = New-HintPanel $lblSample 72
-$tabSample.Controls.Add($panelSample)
+$tabFmtMain.Controls.Add($panelSample)
 $script:panelSample = $panelSample
 
 $txtSample = New-Object Windows.Forms.TextBox
@@ -2256,8 +3188,8 @@ $txtSample.WordWrap = $true
 $txtSample.Font = New-Object Drawing.Font('Consolas', 9)
 $txtSample.BackColor = [Drawing.Color]::White
 $txtSample.Location = New-Object Drawing.Point(6, 84)
-$txtSample.Size = New-Object Drawing.Size(620, 302)
-$txtSample.Anchor = [Windows.Forms.AnchorStyles]::Top -bor [Windows.Forms.AnchorStyles]::Left
+$txtSample.Size = New-Object Drawing.Size(600, 222)
+# 位置/尺寸由 Update-Layout 按说明框实测高度计算，不用 Anchor（Anchor 会再叠一次位移）
 $txtSample.Text = @'
 # ===== 注释写法（本文件支持 # 注释，这是标准 JSON 之外的一层便利）=====
 # 1) 整行注释：一行以 # 开头，整行忽略
@@ -2268,11 +3200,11 @@ $txtSample.Text = @'
     "file": "mcp-relay.log",
     "max_bytes": 5242880,          # 日志到 5MB 自动换新文件
   },
+  # firewall 段只有一件事：启动时要不要先读一遍 Windows 系统防火墙里「实际存在」的规则，再和配置对账
+  #   对账对象是系统防火墙的当前实况，不是和以前的配置文件比 —— 规则被组策略/安全软件/手动改过，只有读实况才发现
+  #   其余防火墙参数（地址/网段/UDP/端口段/黑白名单）都不在这里，见下面的分工说明
   "firewall": {
-    "enabled": true,
-    "local_address": "192.168.110.1",
-    "remote_address": "192.168.110.0/24",
-    "block_udp": true
+    "enabled": true,               # true = 启动先读系统防火墙实际规则并和配置对账（有差异才提权写入）；false = 连读都不读，页面「提交」也跳过（日志一行 SKIPPED）
   },
   "proxies": [
     {
@@ -2302,7 +3234,60 @@ $txtSample.Text = @'
   ]
 }
 '@
-$tabSample.Controls.Add($txtSample)
+$tabFmtMain.Controls.Add($txtSample)
+
+# --- 子 tab 2：防火墙配置格式（firewall-manual.json）---
+$tabFmtFw = New-Object Windows.Forms.TabPage
+$tabFmtFw.Text = '防火墙配置格式'
+$tabFmtFw.Padding = New-Object Windows.Forms.Padding(3)
+[void]$fmtTabs.Controls.Add($tabFmtFw)
+
+$lblSampleFw = New-Object Windows.Forms.Label
+$lblSampleFw.Text = "防火墙手动配置（只读）：这份文件是 firewall-manual.json，是所有防火墙参数的唯一存放处——本机地址、来源网段、UDP、端口段开关、白/黑名单都只在这里写一份，mcp-relay.config.json 里不再有这些字段。它由「防火墙」页的「提交」写入，也可以直接手写。反代端口（listen 里写的那些）永远自动放行，不用也不该写进 allow。改完要点「提交」才会提权写入（会弹 UAC），只改文件不点提交，实际规则不变。"
+$lblSampleFw.AutoSize = $false
+$lblSampleFw.TextAlign = [Drawing.ContentAlignment]::TopLeft
+$panelSampleFw = New-HintPanel $lblSampleFw 72
+$tabFmtFw.Controls.Add($panelSampleFw)
+$script:panelSampleFw = $panelSampleFw
+
+$txtSampleFw = New-Object Windows.Forms.TextBox
+$txtSampleFw.Multiline = $true
+$txtSampleFw.ReadOnly = $true
+$txtSampleFw.ScrollBars = [Windows.Forms.ScrollBars]::Vertical
+$txtSampleFw.WordWrap = $true
+$txtSampleFw.Font = New-Object Drawing.Font('Consolas', 9)
+$txtSampleFw.BackColor = [Drawing.Color]::White
+$txtSampleFw.Location = New-Object Drawing.Point(6, 84)
+$txtSampleFw.Size = New-Object Drawing.Size(600, 222)
+$txtSampleFw.Text = @'
+# ===== 防火墙手动配置 firewall-manual.json =====
+# 由「防火墙」页提交时自动生成/改写；手动编辑也可以，字段名与下面一致即可（支持 # 注释）。
+# 这是全部防火墙参数的唯一一份：主配置 mcp-relay.config.json 里只有防火墙总闸，不再有这些字段。
+# local_address / remote_address 必须写全，缺了防火墙同步会直接报 config-error，不会拿别处的值顶上。
+{
+  "enabled": true,                      # 总开关：false = 白/黑名单全部不生效，只保留反代端口放行
+  "local_address": "192.168.110.20",    # 本机网卡地址（规则里的 LocalAddress）
+  "remote_address": "192.168.110.0/24", # 允许访问的远端网段（VMnet8）
+  "block_udp": true,                    # 是否连 UDP 一起拦
+  "block_unused_ports": false,          # 端口段白名单：true = 把「没被反代用、也没被其它服务占」的端口整段拦掉
+  "allow": [                            # 手动白名单：额外放行的 TCP 端口（写字符串，别写数字）
+    "10000",
+    "7890",
+    "7896",
+    "7897"
+  ],
+  "block": [                            # 手动黑名单：额外拦截的 TCP 端口（撞上放行端口会自动跳过）
+  ]
+}
+
+# 几个口径（跟页面上的行为一致）：
+# 1) 白名单与黑名单互斥：同一个端口两边都写，以「最后那次操作」为准，另一边会被自动删掉。
+# 2) block_unused_ports = true 时，当前正在监听的其它服务端口会自动避让，不会被拦死。
+# 3) 反代端口（mcp-relay.config.json 里 listen 的端口）始终放行，改名单不会动它们。
+# 4) 规则组固定是「XMCP relay」，显示名形如「XMCP allow TCP 7890 manual (VMnet8)」，端口就在名字里。
+'@
+$tabFmtFw.Controls.Add($txtSampleFw)
+$script:txtSampleFw = $txtSampleFw
 
 # --- tab 3：配置内容（可编辑）---
 $tabEdit = New-Object Windows.Forms.TabPage
@@ -2716,7 +3701,7 @@ $tabLog.Padding = New-Object Windows.Forms.Padding(3)
 $script:tabLog = $tabLog
 
 $lblLog = New-Object Windows.Forms.Label
-$lblLog.Text = "下面四个二级 tab：「控制台日志」「反代日志」「链路日志」各取最近 60 条（最新在最上），「日志详解」是字段与原因口径说明。`r`n切到本页或点「刷新」会重新读取；要全文就用底部的记事本按钮。"
+$lblLog.Text = "下面五个二级 tab：「控制台日志」「反代日志」「链路日志」「防火墙日志」各取最近 60 条（最新在最上），「日志详解」是字段与原因口径说明。`r`n切到本页或点「刷新」会重新读取；要全文就用底部对应的「打开…日志」按钮（会用记事本打开）。"
 $lblLog.AutoSize = $false
 $lblLog.TextAlign = [Drawing.ContentAlignment]::TopLeft
 
@@ -2724,32 +3709,46 @@ $panelLog = New-HintPanel $lblLog 54
 $tabLog.Controls.Add($panelLog)
 $script:panelLog = $panelLog
 
+$logBtnFont = if ($script:form.Font) { $script:form.Font } else { New-Object Drawing.Font('Microsoft YaHei UI', 9) }
+function Measure-LogBtnWidth([string]$Text) {
+    # 按钮宽度按文字实测（AutoSize 在自绘主题下会吞掉右侧内边距），五个按钮从左往右顺排
+    return ([Windows.Forms.TextRenderer]::MeasureText($Text, $logBtnFont, (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width + 26)
+}
+
 $btnLogRefresh = New-Object Windows.Forms.Button
 $btnLogRefresh.Text = '刷新日志'
+$btnLogRefresh.Size = New-Object Drawing.Size((Measure-LogBtnWidth $btnLogRefresh.Text), 26)
 $btnLogRefresh.Location = New-Object Drawing.Point(6, 330)
-$btnLogRefresh.Size = New-Object Drawing.Size(96, 26)
 $tabLog.Controls.Add($btnLogRefresh)
 $script:btnLogRefresh = $btnLogRefresh
 
 $btnLogOpen = New-Object Windows.Forms.Button
-$btnLogOpen.Text = '用记事本打开反代日志'
-$btnLogOpen.Location = New-Object Drawing.Point(108, 330)
-$btnLogOpen.Size = New-Object Drawing.Size(160, 26)
+$btnLogOpen.Text = '打开反代日志'
+$btnLogOpen.Size = New-Object Drawing.Size((Measure-LogBtnWidth $btnLogOpen.Text), 26)
+$btnLogOpen.Location = New-Object Drawing.Point(110, 330)
 $tabLog.Controls.Add($btnLogOpen)
 
 $btnLogOpenUi = New-Object Windows.Forms.Button
-$btnLogOpenUi.Text = '用记事本打开控制台日志'
-$btnLogOpenUi.Location = New-Object Drawing.Point(274, 330)
-$btnLogOpenUi.Size = New-Object Drawing.Size(176, 26)
+$btnLogOpenUi.Text = '打开控制台日志'
+$btnLogOpenUi.Size = New-Object Drawing.Size((Measure-LogBtnWidth $btnLogOpenUi.Text), 26)
+$btnLogOpenUi.Location = New-Object Drawing.Point(230, 330)
 $tabLog.Controls.Add($btnLogOpenUi)
 
 $btnLogOpenTrace = New-Object Windows.Forms.Button
 $btnLogOpenTrace.Text = '打开链路日志'
-$btnLogOpenTrace.Location = New-Object Drawing.Point(456, 330)
-$btnLogOpenTrace.Size = New-Object Drawing.Size(156, 26)
+$btnLogOpenTrace.Size = New-Object Drawing.Size((Measure-LogBtnWidth $btnLogOpenTrace.Text), 26)
+$btnLogOpenTrace.Location = New-Object Drawing.Point(384, 330)
 $tabLog.Controls.Add($btnLogOpenTrace)
 
-# 二级 tab：控制台日志 / 反代日志 / 链路日志 / 日志详解，各占一个只读文本框
+$btnLogOpenFw = New-Object Windows.Forms.Button
+$btnLogOpenFw.Text = '打开防火墙日志'
+$btnLogOpenFw.Size = New-Object Drawing.Size((Measure-LogBtnWidth $btnLogOpenFw.Text), 26)
+$btnLogOpenFw.Location = New-Object Drawing.Point(524, 330)
+$tabLog.Controls.Add($btnLogOpenFw)
+$script:btnLogOpenFw = $btnLogOpenFw
+$script:btnLogRow = @($btnLogRefresh, $btnLogOpen, $btnLogOpenUi, $btnLogOpenTrace, $btnLogOpenFw)
+
+# 二级 tab：控制台日志 / 反代日志 / 链路日志 / 防火墙日志 / 日志详解，各占一个只读文本框
 $logTabs = New-Object Windows.Forms.TabControl
 $logTabs.Location = New-Object Drawing.Point(6, 38)
 $logTabs.Size = New-Object Drawing.Size(620, 286)
@@ -2828,15 +3827,38 @@ $txtLogTrace.Dock = [Windows.Forms.DockStyle]::Fill
 $logPageTrace.Controls.Add($txtLogTrace)
 $script:txtLogTrace = $txtLogTrace
 
+$logPageFw = New-Object Windows.Forms.TabPage
+$logPageFw.Text = '防火墙日志'
+$logPageFw.Padding = New-Object Windows.Forms.Padding(4)
+[void]$logTabs.TabPages.Add($logPageFw)
+
+$txtLogFw = New-Object Windows.Forms.TextBox
+$txtLogFw.Multiline = $true
+$txtLogFw.ReadOnly = $true
+$txtLogFw.ScrollBars = [Windows.Forms.ScrollBars]::Both
+$txtLogFw.WordWrap = $false
+$txtLogFw.Font = New-Object Drawing.Font('Consolas', 9)
+$txtLogFw.BackColor = [Drawing.Color]::White
+$txtLogFw.Dock = [Windows.Forms.DockStyle]::Fill
+$logPageFw.Controls.Add($txtLogFw)
+$script:txtLogFw = $txtLogFw
+
 $logPageGuide = New-Object Windows.Forms.TabPage
 $logPageGuide.Text = '日志详解'
 $logPageGuide.Padding = New-Object Windows.Forms.Padding(4)
 [void]$logTabs.TabPages.Add($logPageGuide)
 
-$txtLogGuide = New-Object Windows.Forms.TextBox
-$txtLogGuide.Multiline = $true
+$guideBox = New-ReadingPanel
+$panelGuide = $guideBox.Panel
+# 模板 Panel 自带一个空 TextBox；本页内层换成 RichTextBox，必须先把残留空 Box 摘掉，
+# 否则它 Dock Fill 压在最上层、把 RichTextBox 挡住，页面看起来是空白。
+$panelGuide.Controls.Remove($guideBox.Box)
+# 内层用 RichTextBox：只有它能给分类标题单独套加粗/大一号字体（普通 TextBox 是单字体）
+$txtLogGuide = New-Object Windows.Forms.RichTextBox
 $txtLogGuide.ReadOnly = $true
-$txtLogGuide.ScrollBars = [Windows.Forms.ScrollBars]::Vertical
+$txtLogGuide.DetectUrls = $false
+$txtLogGuide.ShortcutsEnabled = $true
+$txtLogGuide.ScrollBars = [Windows.Forms.RichTextBoxScrollBars]::Vertical
 $txtLogGuide.WordWrap = $true
 $txtLogGuide.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
 $txtLogGuide.BackColor = [Drawing.Color]::White
@@ -2913,18 +3935,56 @@ UNKNOWN_ERROR         未归类异常，需结合「反代日志」页的具体�
 - 字节对不上：up_bytes ≠ down_bytes，按 reason 区分是上游断还是下游写失败。
 
 原始记录见「链路日志」页；详细报错堆栈见「反代日志」页。
-'@
-$txtLogGuide.Text = (To-Crlf $guideText)
 
-# 参照「使用说明」：外层带边框 Panel 留内边距，内层 TextBox 无边框铺满，文字不贴边框
-$panelGuide = New-Object Windows.Forms.Panel
-$panelGuide.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
-$panelGuide.BackColor = [Drawing.Color]::White
-$panelGuide.Padding = New-Object Windows.Forms.Padding(10, 8, 10, 8)
-$panelGuide.Location = New-Object Drawing.Point(6, 6)
-$panelGuide.Size = New-Object Drawing.Size(620, 340)
+防火墙日志 · 口径详解（firewall-sync.log）
+【文件与结构】
+- 文件在安装目录：firewall-sync.log；超过 256KB 自动挪成 firewall-sync.log.old。
+- 一行一条事件：[时间] fw=<会话ID> event=<事件> key=value ...。一次比对/写入（一个进程）共用一个 fw=<id>，段首那条 60 个等号的线表示「一次操作的开头」。
+- 控制台「防火墙日志」页是最新在最上、只显示最近 60 条；要全文点页面底部「打开防火墙日志」。
+
+【一次操作正常有多少行】
+- 什么都没变：3 行 —— START / PLAN / DONE(state=consistent)。
+- 改了 1~3 条：5~7 行 —— 多出 MISSING（要建哪几条）或 EXTRA（要删哪几条）的逐条。
+- 改了很多条（超过 3 条）：5 行左右 —— MISSING / EXTRA 压成一行 n=… tags="…"。
+- DELETED / CREATED 默认不打：MISSING 已经说要建哪些、EXTRA 已经说要删哪些，DONE 里有 add/del 计数，写成功就不再重复一遍。
+
+【事件与字段】
+- START：op=apply|compare，pid=写入进程号。
+- PLAN：allow=放行条数，block=拦截条数，segment=端口段机制 on|off，add=要新建几条，del=要删几条，mode=incremental|rebuild。
+- MISSING：缺的规则（也就是要新建的），逐条 rule="XMCP allow TCP 7899 manual (VMnet8)"；超过 3 条压成 MISSING n=7 tags="7899,7897,…"（tags 是端口清单）。
+- EXTRA：多的规则（也就是要删除的），写法同上。
+- APPLY：开始写入，带 mode 与 add/del，是"真正动手"的时间点（排查慢写入看这行）。
+- DONE：state=consistent（本来就一致，什么都没做）| ok（写完了）；rules=规则总数，add/del=本次新建/删掉条数（都是 0 就是没动）。
+- CONFLICT：黑名单端口撞上放行端口，自动跳过（Block 优先级高于 Allow，撞上会把端口拦死）。
+- WARN reason=delete-failed：批量删除后仍有残留，tags=没删掉的端口，去防火墙页再提交一次即可。
+- ERROR reason=needs-admin（没提权）| create-failed（建完仍缺，rules=缺哪几条）| config-error（配置读不出来）。
+
+【增量还是整组重建】
+- mode=incremental：只删 EXTRA、只建 MISSING，其余规则原样不动。
+- mode=rebuild：整组重建（先清空规则组再按目标清单建回来）；重建时不会再逐条刷 CREATED，看 PLAN 的 add 和 DONE 的 rules 就够。
+- 判定办法：规则名里已经编码了动作/协议/端口，名单增删靠名字比对就够；唯一从名字看不出来的是本机/远端网段，所以用 firewall-addr.txt 记住上次成功写入时的「本机|远端」，一致走增量，网段变了或没有这份记录才重建。
+- 为什么优先增量：整组删光再建会出现几十毫秒的「规则真空」，这段时间 VM 网段本该校拦的端口是敞开的；增量把这段窗口消掉了。
+
+【三种常见操作长什么样】
+1) 加一个白名单端口 7899（总开关是开着的）：
+   START → PLAN add=1 allow=6 … mode=incremental → MISSING rule="…7899…" → APPLY add=1 → DONE add=1 rules=6 state=ok
+2) 关总开关（白名单 7890/7896/7897 全部失效，只剩反代端口）：
+   START → PLAN add=0 allow=1 del=3 mode=incremental → EXTRA×3 → APPLY del=3 → DONE add=0 del=3 rules=1 state=ok
+3) 只想确认规则对不对（启动/状态页触发的比对，不写规则）：
+   START op=compare → PLAN add=0 allow=4 block=0 del=0 mode=incremental → DONE add=0 del=0 rules=4 state=consistent
+
+【要看逐条明细时】
+- 加 -Detail：firewall-sync.ps1 -Detail -Apply，会展开 SYNC / LISTEN / MANUAL_ALLOW / MANUAL_BLOCK / SEGMENT / DESIRED，以及逐条 DELETED / CREATED；平时不需要。
+'@
+# 阅读框模板（New-ReadingPanel）已建好外层 Panel；内层 RichTextBox 挂进 Panel 后再分级渲染，
+# 避免控件未挂容器时句柄未创建、内容不绘制。
+# 日志详解是嵌在二级 tab（$logTabs）里的子页：外层 Panel 用 Dock Fill 跟随子页客户区自适应，
+# 不能套用主阅读框的固定 Size 公式（那是按整页 tabs 高度算的，套到子页会把框撑高、滚动条压到下边框）。
+$panelGuide.Dock = [Windows.Forms.DockStyle]::Fill
 $panelGuide.Controls.Add($txtLogGuide)
 $logPageGuide.Controls.Add($panelGuide)
+# 挂容器后再分级渲染（板块/小节/事件小标加粗或大一号），正文常规
+Fill-GuideRich $txtLogGuide $guideText
 $script:panelGuide = $panelGuide
 $script:txtLogGuide = $txtLogGuide
 
@@ -2991,15 +4051,9 @@ $tabHelp.Padding = New-Object Windows.Forms.Padding(3)
 [void]$tabs.Controls.Add($tabHelp)
 $script:tabHelp = $tabHelp
 
-$txtHelp = New-Object Windows.Forms.TextBox
-$txtHelp.Multiline = $true
-$txtHelp.ReadOnly = $true
-$txtHelp.ScrollBars = [Windows.Forms.ScrollBars]::Vertical
-$txtHelp.WordWrap = $true
-$txtHelp.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
-$txtHelp.BackColor = [Drawing.Color]::White
-$txtHelp.BorderStyle = [Windows.Forms.BorderStyle]::None
-$txtHelp.Dock = [Windows.Forms.DockStyle]::Fill
+$helpBox = New-ReadingPanel
+$panelHelp = $helpBox.Panel
+$txtHelp = $helpBox.Box
 $txtHelp.Text = @'
 XMCP 局域网反代工具 · 使用说明
 ================================
@@ -3103,7 +4157,7 @@ README.md                                 完整文档（含排障记录）
 2. 第一次双击桌面快捷方式，程序会自己完成三件事：
    · 没有 mcp-relay.config.json 就按本机网卡自动生成一份（监听地址、网段都取当前机器）；
    · 在目录里生成「XMCP 反代工具.lnk」（黄底黑 X 图标），以后双击它就够；
-   · 起反代 + 比对防火墙（首次会弹一次 UAC，允许即可）。
+   · 起反代 + 拿 Windows 系统防火墙里的实际规则和配置对账（首次会弹一次 UAC，允许即可）。
 3. 对方机器需要自己装 Python 3（程序会自动找 pythonw/python，找不到会在状态页提示）。
 4. 上游服务（例如 XTerminal 的 MCP）没装或没开时，连通性会显示 000 不通——这是正常的，
    装好上游、把 target 改成它实际监听的 127.0.0.1 端口即可。
@@ -3116,12 +4170,6 @@ README.md                                 完整文档（含排障记录）
    powershell -ExecutionPolicy Bypass -File XMCP控制台.ps1 -BootstrapOnly
 '@
 
-$panelHelp = New-Object Windows.Forms.Panel
-$panelHelp.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
-$panelHelp.BackColor = [Drawing.Color]::White
-$panelHelp.Padding = New-Object Windows.Forms.Padding(10, 8, 10, 8)
-$panelHelp.Location = New-Object Drawing.Point(6, 6)
-$panelHelp.Size = New-Object Drawing.Size(620, 340)
 $panelHelp.Controls.Add($txtHelp)
 $tabHelp.Controls.Add($panelHelp)
 $script:panelHelp = $panelHelp
@@ -3133,6 +4181,22 @@ $tabAbout.Text = '关于软件'
 $tabAbout.Padding = New-Object Windows.Forms.Padding(3)
 [void]$tabs.Controls.Add($tabAbout)
 $script:tabAbout = $tabAbout
+
+$aboutBox = New-ReadingPanel
+$panelAbout = $aboutBox.Panel
+# 模板自带空 Box 摘掉：本页内层自定义为「顶部 logo 图 + 下方正文」，避免空 Box 遮挡
+$panelAbout.Controls.Remove($aboutBox.Box)
+
+# 顶部极客盟 logo（Dock Top，等比缩放居中，白底）
+$logoFile = Join-Path $root 'logo-geek-union.png'
+$picLogo = New-Object Windows.Forms.PictureBox
+$picLogo.Dock = [Windows.Forms.DockStyle]::Top
+$picLogo.Height = 88
+$picLogo.SizeMode = [Windows.Forms.PictureBoxSizeMode]::Zoom
+$picLogo.BackColor = [Drawing.Color]::White
+if (Test-Path -LiteralPath $logoFile) {
+    try { $picLogo.Image = [Drawing.Image]::FromFile($logoFile) } catch { $picLogo.Image = $null }
+}
 
 $txtAbout = New-Object Windows.Forms.TextBox
 $txtAbout.Multiline = $true
@@ -3146,19 +4210,21 @@ $txtAbout.Dock = [Windows.Forms.DockStyle]::Fill
 $txtAbout.Text = @'
 XMCP 反代工具
 
-版本号      1.1.0（2026-11-20）
-作者        极客盟工具开发组
+版本号      2.1.0（2026-12-09）
+作者        极客盟开发组
 问题反馈    联系微信 xywaykie
 
 适用系统    Windows 10 / 11（64 位）
 运行依赖    Windows PowerShell 5.1 + Python 3（自动探测：常见安装目录或系统 PATH 均可）
 安装方式    绿色版、免安装：解压即用，整个目录可随意拷贝，不写注册表、不改系统设置
 
-界面技术    PowerShell + WinForms，单窗口七页：
-            状态 / 配置格式 / 配置内容 / 运行日志 / MCP探针 / 使用说明 / 关于软件
+界面技术    PowerShell + WinForms，八个主标签：
+            状态 / 防火墙 / 配置格式 / 配置内容 / 运行日志 / MCP探针 / 使用说明 / 关于软件；
+            「运行日志」内含五个子视图：控制台日志 / 反代日志 / 链路日志 / 防火墙日志 / 日志详解
 反代实现    Python 标准库（socket + threading），不依赖任何第三方包
 上游支持    target 可写 http:// 或 https://；https 给只开加密端口的服务，不校验自签证书，对外仍明文
-防火墙      按配置自动生成「精确放行 + 补集拦截」规则组 XMCP relay，需管理员权限时弹一次 UAC
+防火墙      独立页签：总开关（开=黑白名单生效，关=只保留反代端口放行）、手动白/黑名单、
+            规则清单实时可查；写入需管理员权限时弹一次 UAC
 
 功能一览
 · 多代理并存：一份 JSON 挂任意多组「监听地址 -> 上游」，各自独立启停，互不影响；
@@ -3168,18 +4234,22 @@ XMCP 反代工具
   小结行单独报「几个通达、几个上游异常、几个不通」，不再拿 502 冒充可达；
 · 原因写清楚：每条结果下面再给一行具体原因——上游没监听、在监听但不应答、防火墙拦下、
   HTTPS 目标握不上、令牌缺失，以及 rewrite_host 的实况（已是 true 就不再劝你改）；
+· 链路追踪日志：一个 trace_id 贯穿单次请求的接入、上游、交付、结束全过程，同一请求的多条记录可串起来排查；
+· 防火墙日志与口径详解：防火墙规则的比对/写入过程单独成视图，「日志详解」页逐条解释事件、字段、
+  结束原因与增量/重建判定，不用翻脚本；
 · MCP 探针：填上游本体地址 + 可选令牌，按旧规范 initialize、新规范 server/discover 各打一发，
-  握出会话号再探 GET 通知流与 DELETE 会话，输出兼容性矩阵（双协议 / 仅旧 / 仅新 / 需要鉴权 / 连不上）；
+  握出会话号再探 GET 通知流与 DELETE 会话，报告首行直接报「探测服务端：名称 版本」，
+  输出兼容性矩阵（双协议 / 仅旧 / 仅新 / 需要鉴权 / 连不上）；
 · Host 校验：探针额外打一发只换 Host 头的变体，与基线对比，判断上游是否存在 Host 限制、是否需要改写 rewrite_host；
 · 配置编辑：内置编辑器 + 行列定位校验 + 一键格式化（每键一行、2 空格缩进），保存前先验证并留 .bak；
-· 双日志分栏：控制台日志与反代日志分开看，最新一条永远在最上面；
+· 多日志视图：控制台 / 反代 / 链路 / 防火墙日志分开看，最新一条永远在最上面；
 · 托盘常驻：最小化到右下角，双击图标还原；关窗口不杀反代，反代掉线再还原会自动拉起；
 · 一键复制：底部「全选复制」按当前页取内容，状态、报告、配置都能直接贴出去排查。
 
 程序特点
 · 不改第三方程序文件：XTerminal 的 asar 一行没动；
 · 配置外置：监听地址、上游、超时、日志大小全部写在 JSON 里，改配置不改代码；
-· 启动即自检：自动拉起反代、自动比对防火墙、自动测连通性，状态页直接给结论；
+· 启动即自检：自动拉起反代、自动读 Windows 系统防火墙的实际规则和配置对账、自动测连通性，状态页直接给结论；
 · 出错有话说：格式错误定位到行列，配置不会被写坏，旧文件留 .bak。
 
 同目录脚本（命令行也能用）
@@ -3195,13 +4265,9 @@ XMCP 反代工具
 文档        README.md（在程序目录下，含完整部署说明、探针用法与排障记录）
 '@
 
-$panelAbout = New-Object Windows.Forms.Panel
-$panelAbout.BorderStyle = [Windows.Forms.BorderStyle]::FixedSingle
-$panelAbout.BackColor = [Drawing.Color]::White
-$panelAbout.Padding = New-Object Windows.Forms.Padding(10, 8, 10, 8)
-$panelAbout.Location = New-Object Drawing.Point(6, 6)
-$panelAbout.Size = New-Object Drawing.Size(620, 340)
+# Dock 停靠顺序：Fill 正文先加，Top 的 logo 后加（后加者先停靠到顶部）
 $panelAbout.Controls.Add($txtAbout)
+$panelAbout.Controls.Add($picLogo)
 $tabAbout.Controls.Add($panelAbout)
 $script:panelAbout = $panelAbout
 $script:txtAbout = $txtAbout
@@ -3236,6 +4302,15 @@ Write-UiLog ('t=' + [Math]::Round($script:sw.Elapsed.TotalSeconds, 1) + 's ui bu
 
 $lblHint = New-Object Windows.Forms.Label
 $lblHint.Text = '连通 → 点"1. 最小化"收进托盘；配置与日志在顶部 tab 里改、查。'
+# 主配置里残留旧的防火墙字段时，用提示行点出来（这些字段已只在 firewall-manual.json 保存，写在这里不生效）
+try {
+    $legacyCfg = Get-RelayConfig -Root $root
+    $legacyFw = @($legacyCfg.FirewallLegacy)
+    if ($legacyFw.Count -gt 0) {
+        $lblHint.Text = '提示：mcp-relay.config.json 的 firewall 段里有 ' + ($legacyFw -join ' / ') + '，这些已不再使用（只存在 firewall-manual.json），可以删掉这几行。'
+        Write-UiLog ('config legacy firewall fields: ' + ($legacyFw -join ','))
+    }
+} catch { }
 $lblHint.Location = New-Object Drawing.Point(12, 502)
 $lblHint.Size = New-Object Drawing.Size(656, 20)
 $form.Controls.Add($lblHint)
@@ -3253,7 +4328,12 @@ $btnSelCopy.add_Click({
     try {
         switch ($script:tabs.SelectedTab.Text) {
             '状态'     { $box = $script:txtStatus }
-            '配置格式' { $box = $txtSample }
+            '防火墙'   { $box = $script:txtFwRules }
+            '配置格式' {
+                if ($script:fmtTabs -and $script:fmtTabs.SelectedTab) {
+                    if ($script:fmtTabs.SelectedTab.Text -eq '防火墙配置格式') { $box = $script:txtSampleFw } else { $box = $txtSample }
+                } else { $box = $txtSample }
+            }
             '配置内容' { $box = $script:txtCfg }
             'MCP探针' { $box = $script:txtProbeResult }
             '使用说明' { $box = $script:txtHelp }
@@ -3360,13 +4440,15 @@ $btnLogRefresh.add_Click({ Update-LogView })
 $btnLogOpen.add_Click({ Open-LogFile -Path (Join-Path $root 'mcp-relay.log') })
 $btnLogOpenUi.add_Click({ Open-LogFile -Path $uiLog })
 $btnLogOpenTrace.add_Click({ Open-LogFile -Path $traceLog })
+$btnLogOpenFw.add_Click({ Open-LogFile -Path (Join-Path $root 'firewall-sync.log') })
 
-# 切换 tab：进"配置内容"且没改动 → 重新读文件；进"运行日志" → 刷新日志
+# 切换 tab：进"配置内容"且没改动 → 重新读文件；进"运行日志" → 刷新日志；进"防火墙" → 刷新规则清单
 $tabs.add_SelectedIndexChanged({
     if (-not $script:configDirty) {
         if ($script:tabs.SelectedTab -eq $script:tabEdit) { Reload-ConfigEditor }
     }
     if ($script:tabs.SelectedTab -eq $script:tabLog) { Update-LogView }
+    if ($script:tabs.SelectedTab -eq $script:tabFw) { Update-FirewallView }
 })
 
 # 后台启停任务的轮询（UI 线程只负责看是否完成）
@@ -3417,6 +4499,12 @@ $script:statusTimer = New-Object Windows.Forms.Timer
 $script:statusTimer.Interval = $script:statusRefreshMs
 $script:statusTimer.add_Tick({
     try {
+        # 防火墙页可见时轻量刷新规则清单（提权写入是后台异步的，15 秒一轮跟上变化，不必手动点刷新）
+        if ($script:tabs -and $script:tabs.SelectedTab -eq $script:tabFw) { Update-FirewallView }
+        # 停在「运行日志 -> 防火墙日志」时也轮询刷新，开关/提交后不用手动点刷新就能看到新记录
+        if ($script:tabs -and $script:tabs.SelectedTab -eq $script:tabLog -and
+            $script:logTabs -and $script:logTabs.SelectedTab -and
+            $script:logTabs.SelectedTab.Text -eq '防火墙日志') { Update-FwLogView }
         if ($script:bgHandle -or $script:probeHandle) { return }
         if ($script:statusChecking) { return }
         Background-StatusCheck
@@ -3438,11 +4526,22 @@ function Update-Layout {
         $script:txtStatus.Location = New-Object Drawing.Point(6, 6)
         $script:txtStatus.Size = New-Object Drawing.Size(($pw - 12), ($ph - 12))
         Set-TextInnerPad $script:txtStatus
-        # 配置格式页（说明框 + 样板）
+        # 配置格式页（两个子 tab：主配置格式 / 防火墙配置格式）
+        $script:fmtTabs.Location = New-Object Drawing.Point(6, 4)
+        $script:fmtTabs.Size = New-Object Drawing.Size(($pw - 12), ($ph - 8))
+        $fmtPageW = ($pw - 12) - 10
+        $fmtPageH = ($ph - 8) - 26
+        # 说明框高度按文字实测，长文案不切字；下面的文本框紧接着排到底
+        $hSample = Measure-HintHeight $lblSample ($fmtPageW - 12)
         $script:panelSample.Location = New-Object Drawing.Point(6, 4)
-        $script:panelSample.Size = New-Object Drawing.Size(($pw - 12), 72)
-        $txtSample.Location = New-Object Drawing.Point(6, 84)
-        $txtSample.Size = New-Object Drawing.Size(($pw - 12), ($ph - 92))
+        $script:panelSample.Size = New-Object Drawing.Size(($fmtPageW - 12), $hSample)
+        $txtSample.Location = New-Object Drawing.Point(6, ($hSample + 12))
+        $txtSample.Size = New-Object Drawing.Size(($fmtPageW - 12), ([Math]::Max(60, ($fmtPageH - $hSample - 20))))
+        $hSampleFw = Measure-HintHeight $lblSampleFw ($fmtPageW - 12)
+        $script:panelSampleFw.Location = New-Object Drawing.Point(6, 4)
+        $script:panelSampleFw.Size = New-Object Drawing.Size(($fmtPageW - 12), $hSampleFw)
+        $script:txtSampleFw.Location = New-Object Drawing.Point(6, ($hSampleFw + 12))
+        $script:txtSampleFw.Size = New-Object Drawing.Size(($fmtPageW - 12), ([Math]::Max(60, ($fmtPageH - $hSampleFw - 20))))
         # 配置内容页（编辑区 = 行号栏 + 富文本框，底下再留一行状态/报错）
         $script:panelEdit.Location = New-Object Drawing.Point(6, 4)
         $script:panelEdit.Size = New-Object Drawing.Size(($pw - 12), 46)
@@ -3462,10 +4561,126 @@ function Update-Layout {
         $script:panelLog.Size = New-Object Drawing.Size(($pw - 12), 54)
         $script:logTabs.Location = New-Object Drawing.Point(6, 64)
         $script:logTabs.Size = New-Object Drawing.Size(($pw - 12), ($ph - 64 - 34))
-        $btnLogRefresh.Location = New-Object Drawing.Point(6, ($ph - 32))
-        $btnLogOpen.Location = New-Object Drawing.Point(108, ($ph - 32))
-        $btnLogOpenUi.Location = New-Object Drawing.Point(274, ($ph - 32))
-        $btnLogOpenTrace.Location = New-Object Drawing.Point(456, ($ph - 32))
+        # 底部按钮行：按实测宽度从左往右顺排，窗口变窄也不会互相压字
+        $xLogBtn = 6
+        foreach ($b in $script:btnLogRow) {
+            $b.Location = New-Object Drawing.Point($xLogBtn, ($ph - 32))
+            $xLogBtn += ($b.Width + 6)
+        }
+        # 防火墙页（说明框 + 开关行 + 规则清单 + 手动添加行），随窗口拉伸
+        $script:panelFw.Location = New-Object Drawing.Point(6, 4)
+        $fwHintW = ($pw - 12)
+        # 说明框高度按文字实际排版算：窗口拉宽行数变少，框跟着变矮，下面整体上移
+        $fwHintTextW = $fwHintW - 22          # 减掉边框 1×2 和内边距 10×2
+        $fwHintH = 58
+        try {
+            $fwFont = if ($script:lblFw.Font) { $script:lblFw.Font } else { New-Object Drawing.Font('Microsoft YaHei UI', 9) }
+            $fwMeas = [Windows.Forms.TextRenderer]::MeasureText(
+                $script:lblFw.Text, $fwFont,
+                (New-Object Drawing.Size([Math]::Max(120, $fwHintTextW), 2000)),
+                [Windows.Forms.TextFormatFlags]::WordBreak)
+            $fwHintH = $fwMeas.Height + 14    # 上下内边距 5+5、边框 1+1，再留 2px 余量
+            if ($fwHintH -lt 44) { $fwHintH = 44 }
+        } catch { $fwHintH = 58 }
+        $fwTop = 4 + $fwHintH                 # 说明框底边
+        $script:panelFw.Size = New-Object Drawing.Size($fwHintW, $fwHintH)
+        # 左右两栏：左侧规则页（开关 + 规则清单 + 手动添加行），右侧配置 JSON 视图
+        $fwGap = 8
+        $leftW = [Math]::Round(($pw - 12 - $fwGap) / 2)
+        $rightX = 6 + $leftW + $fwGap
+        $rightW = $pw - 6 - $rightX
+        # 首部两行：左栏两行两开关，右栏第一行标题、第二行两个按钮 —— 各占各的宽度，
+        # 再窄的窗口也不会出现「左边文字盖住右边文字」
+        $fwRowH = 28
+        $fwHeadTop = $fwTop + 8
+        $fwSwAvail = [Math]::Max(120, ($leftW - 12))
+        $swFont = if ($script:chkFwEnabled.Font) { $script:chkFwEnabled.Font } else { New-Object Drawing.Font('Microsoft YaHei UI', 9) }
+        $c1 = @('启用防火墙管控（黑白名单生效）', '启用防火墙管控（黑白名单）', '启用防火墙管控', '防火墙管控')
+        $c2 = @('端口段白名单（block_unused_ports）', '端口段白名单（block_unused）', '端口段白名单', '端口段')
+        $sw1 = $c1[-1]
+        foreach ($t in $c1) {
+            $wT = [Windows.Forms.TextRenderer]::MeasureText($t, $swFont, (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width + 22
+            if ($wT -le $fwSwAvail) { $sw1 = $t; break }
+        }
+        if ($script:chkFwEnabled.Text -ne $sw1) { $script:chkFwEnabled.Text = $sw1 }
+        $sw2 = $c2[-1]
+        foreach ($t in $c2) {
+            $wT = [Windows.Forms.TextRenderer]::MeasureText($t, $swFont, (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width + 22
+            if ($wT -le $fwSwAvail) { $sw2 = $t; break }
+        }
+        if ($script:chkFwBlockUnused.Text -ne $sw2) { $script:chkFwBlockUnused.Text = $sw2 }
+        $script:chkFwEnabled.Location = New-Object Drawing.Point(6, $fwHeadTop)
+        $script:chkFwBlockUnused.Location = New-Object Drawing.Point(6, ($fwHeadTop + $fwRowH))
+        # 左右两个文本框：上下边界严格对齐（首部占两行 + 一行间隔）
+        $fwBoxTop = ($fwHeadTop + $fwRowH * 2 + 4)
+        $fwBoxH = ($ph - $fwBoxTop - 46)
+        $script:panelFwRules.Location = New-Object Drawing.Point(6, $fwBoxTop)
+        $script:panelFwRules.Size = New-Object Drawing.Size($leftW, $fwBoxH)
+        $fwRowY = ($ph - 36)                  # 底部：端口输入 + 名单选择 + 端口搜索 + 提交/刷新
+        $script:lblFwPort.Location = New-Object Drawing.Point(6, ($fwRowY + 4))
+        # 输入端口框收到 84，白/黑名单单选项紧跟其后（从 136 起），右边空档留给「端口搜索」
+        $script:txtFwPort.Location = New-Object Drawing.Point(46, $fwRowY)
+        $script:txtFwPort.Size = New-Object Drawing.Size(84, 24)
+        $rbX = 136
+        # 单选项宽度自己量（Windows 的 AutoSize 在自绘 tab 主题下会少算内边距，右侧常被吞掉十几个像素），
+        # 量准了才能保证右边的端口搜索压不到「黑名单」这几个字
+        $rbFont = if ($script:rbFwAllow.Font) { $script:rbFwAllow.Font } else { New-Object Drawing.Font('Microsoft YaHei UI', 9) }
+        $wRbAllow = [Windows.Forms.TextRenderer]::MeasureText('白名单（放行）', $rbFont, (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width + 24
+        $wRbBlock = [Windows.Forms.TextRenderer]::MeasureText('黑名单（拦截）', $rbFont, (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width + 24
+        $script:rbFwAllow.Size = New-Object Drawing.Size($wRbAllow, 24)
+        $script:rbFwAllow.Location = New-Object Drawing.Point($rbX, ($fwRowY + 2))
+        $rbX2 = $rbX + $wRbAllow + 4
+        $script:rbFwBlock.Size = New-Object Drawing.Size($wRbBlock, 24)
+        $script:rbFwBlock.Location = New-Object Drawing.Point($rbX2, ($fwRowY + 2))
+        $rbEndX = $rbX2 + $wRbBlock
+        # 提交 / 刷新贴到整页最右边（右栏底边），与右边界留 6px
+        $submitX = ($pw - 6 - 70 - 4 - 70)
+        $script:btnFwSubmit.Location = New-Object Drawing.Point($submitX, $fwRowY)
+        $script:btnFwRefresh.Location = New-Object Drawing.Point(($pw - 6 - 70), $fwRowY)
+        # 端口搜索：放到右栏配置框下面那一行（与 提交/刷新 同一水平），贴着右栏左边界往右排；
+        # 搜索框宽度跟左边「端口」输入框一样（84），窗口太窄才压到 60，绝不压住左边的白/黑名单
+        $wSearchBtn = [Math]::Max(48, $script:btnFwSearch.PreferredSize.Width)
+        $wLblSearch = [Math]::Max(40, $script:lblFwSearch.PreferredSize.Width)
+        $bandLeft = [Math]::Max($rightX, ($rbEndX + 8))
+        $bandRight = ($submitX - 10)
+        # 「端口搜索：」标签不再因为窗口变窄就整块消失（地板宽度下也不会被提交按钮压住）：
+        # 标签永远显示，空间不够先把搜索框从 84 收到 56，按钮最窄 48，再不够才收到 44 并把框压到 40
+        $script:lblFwSearch.Visible = $true
+        $boxLeft = ($bandLeft + $wLblSearch + 6)
+        $wSearchBox = [Math]::Min(84, [Math]::Max(44, ($bandRight - $wSearchBtn - 8 - $boxLeft)))
+        $script:lblFwSearch.Location = New-Object Drawing.Point($bandLeft, ($fwRowY + 5))
+        $script:txtFwSearch.Location = New-Object Drawing.Point($boxLeft, $fwRowY)
+        $script:txtFwSearch.Size = New-Object Drawing.Size($wSearchBox, 24)
+        $btnSearchX = ($boxLeft + $wSearchBox + 8)
+        $script:btnFwSearch.Location = New-Object Drawing.Point($btnSearchX, $fwRowY)
+        $script:btnFwSearch.Size = New-Object Drawing.Size($wSearchBtn, 26)
+        # 右侧：第一行标题（独占整条右栏宽），第二行导入/导出两个按钮靠右
+        $btnFont = if ($script:btnFwImport.Font) { $script:btnFwImport.Font } else { New-Object Drawing.Font('Microsoft YaHei UI', 9) }
+        $btnPad = 22
+        $wFull = [Windows.Forms.TextRenderer]::MeasureText('导入防火墙配置', $btnFont, (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width
+        $wFull += [Windows.Forms.TextRenderer]::MeasureText('导出防火墙配置', $btnFont, (New-Object Drawing.Size(3000, 20)), [Windows.Forms.TextFormatFlags]::NoPadding).Width + $btnPad * 2 + 4 + 8
+        $wantFull = ($rightW - 8) -ge $wFull
+        if ($wantFull) {
+            if ($script:btnFwImport.Text -ne '导入防火墙配置') { $script:btnFwImport.Text = '导入防火墙配置' }
+            if ($script:btnFwExport.Text -ne '导出防火墙配置') { $script:btnFwExport.Text = '导出防火墙配置' }
+        } else {
+            if ($script:btnFwImport.Text -ne '导入') { $script:btnFwImport.Text = '导入' }
+            if ($script:btnFwExport.Text -ne '导出') { $script:btnFwExport.Text = '导出' }
+        }
+        $wFwExport = $script:btnFwExport.PreferredSize.Width
+        $wFwImport = $script:btnFwImport.PreferredSize.Width
+        $lblFwCfgW = [Math]::Max(40, ($rightW - 8))
+        $script:lblFwCfg.Location = New-Object Drawing.Point($rightX, $fwHeadTop)
+        $script:lblFwCfg.Size = New-Object Drawing.Size($lblFwCfgW, 20)
+        $fwDirty = ($null -ne $script:fwCfgBaseline -and (Get-FwCfgKey $script:txtFwConfig.Text) -ne (Get-FwCfgKey $script:fwCfgBaseline))
+        Update-FwCfgLabel $fwDirty $lblFwCfgW
+        $script:btnFwExport.Location = New-Object Drawing.Point(($rightX + $rightW - $wFwExport), ($fwHeadTop + $fwRowH - 4))
+        $script:btnFwImport.Location = New-Object Drawing.Point(($rightX + $rightW - $wFwExport - 4 - $wFwImport), ($fwHeadTop + $fwRowH - 4))
+        $script:panelFwCfg.Location = New-Object Drawing.Point($rightX, $fwBoxTop)
+        $script:panelFwCfg.Size = New-Object Drawing.Size($rightW, $fwBoxH)
+        # 两栏文本框每次重排都可能是新尺寸：把纵向滚动偏移归零，首行不会被上边框切半行
+        Reset-RtbScrollTop $script:txtFwRules
+        Reset-RtbScrollTop $script:txtFwConfig
         # MCP 探针页（说明框 + 地址一行 + 令牌/按钮一行 + 结果框）
         # 说明框高度按文字实际排版算，不写死：窗口拉宽后文字行数变少，框也跟着变矮，
         # 底下不留一片空白；下面的地址行/令牌行/结果框都相对框底往下排。
@@ -3502,9 +4717,10 @@ function Update-Layout {
         $script:panelHelp.Size = New-Object Drawing.Size(($pw - 12), ($ph - 12))
         $script:panelAbout.Location = New-Object Drawing.Point(6, 6)
         $script:panelAbout.Size = New-Object Drawing.Size(($pw - 12), ($ph - 12))
+        # $panelGuide 已 Dock Fill 跟随二级 tab 子页自适应，这里不再手工给位置/尺寸（否则会把框撑高）；
+        # RichTextBox 没有 Padding 属性，补套 EM_SETRECT 内边距，避免文字贴边框
         if ($script:panelGuide) {
-            $script:panelGuide.Location = New-Object Drawing.Point(6, 6)
-            $script:panelGuide.Size = New-Object Drawing.Size(($pw - 12), ($ph - 12))
+            Set-TextInnerPad -Box $script:txtLogGuide -Left 10 -Top 8 -Right 10 -Bottom 8
         }
         # 底部按钮：三个主按钮等宽等距对齐，右侧固定「全选复制」90x30
         $gap = 8
@@ -3525,7 +4741,24 @@ function Update-Layout {
     }
 }
 
-$form.add_Resize({ Update-Layout })
+$script:layoutPending = $false
+$form.add_Resize({
+    # 窗口拖动时 Resize 先到、tab 控件的新 ClientSize 还没刷出来，
+    # 这一轮算出来的 $pw 是旧宽度，底部「端口搜索/提交/刷新」就会按旧宽度排、跑到窗口外。
+    # 所以先立刻排一次（跟手），再在本轮布局走完后补排一次（用真实宽度收口）。
+    Update-Layout
+    if (-not $script:layoutPending) {
+        $script:layoutPending = $true
+        try {
+            [void]$script:form.BeginInvoke([Windows.Forms.MethodInvoker]{
+                $script:layoutPending = $false
+                Update-Layout
+            })
+        } catch {
+            $script:layoutPending = $false
+        }
+    }
+})
 
 # 右上角 X：缩到托盘，不带走反代
 $form.add_FormClosing({
